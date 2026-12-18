@@ -50,9 +50,35 @@ def conversation_key(body: dict, dialect: str) -> str | None:
     return hashlib.sha1(json.dumps(head, sort_keys=True, default=str).encode()).hexdigest()
 
 
+IMAGE_TYPES = ("image", "image_url", "input_image")
+IMAGE_TOKENS = 1600     # what one picture costs a model, whatever its base64 runs to
+
+
+def _without_images(x):
+    """(x with its picture blocks taken out, how many there were): base64 is not text to a model."""
+    if isinstance(x, list):
+        out, n = [], 0
+        for item in x:
+            kept, k = _without_images(item)
+            n += k
+            if kept is not None:
+                out.append(kept)
+        return out, n
+    if isinstance(x, dict):
+        if x.get("type") in IMAGE_TYPES:
+            return None, 1
+        out, n = {}, 0
+        for key, value in x.items():
+            out[key], k = _without_images(value)
+            n += k
+        return out, n
+    return x, 0
+
+
 def estimate_tokens(body: dict) -> int:
-    size = len(json.dumps([body.get("system"), body.get("messages"), body.get("tools")], default=str))
-    return int(size / 3.5)
+    parts, images = _without_images([body.get("system"), body.get("messages"), body.get("tools")])
+    size = len(json.dumps(parts, default=str))
+    return int(size / 3.5) + images * IMAGE_TOKENS
 
 
 def classify(status: int, text: str) -> str:
@@ -625,9 +651,12 @@ class Core:
                                            rid=ctx.rid, desc=desc, min_context=min_ctx, overflow=overflow)
             ctx.queued += time.monotonic() - t_q
             if st is None:
-                trig = "queue" if self.router.pool_available(model, min_ctx) else "connect"
-                if not self.router.pool_available(model, None) and min_ctx:
-                    trig = "context"
+                if self.router.pool_available(model, min_ctx):
+                    trig = "queue"
+                elif min_ctx and self.router.pool_available(model, None):
+                    trig = "context"        # healthy, but none of the pool holds a prompt this size
+                else:
+                    trig = "connect"
                 last = Outcome(False, trig, error={"queue": "all pool endpoints stayed busy",
                                                    "connect": "no healthy pool endpoint",
                                                    "context": "prompt is larger than the pool's context"}[trig])

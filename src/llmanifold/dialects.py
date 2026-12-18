@@ -473,8 +473,9 @@ class AnthropicPassthrough(_StreamBase):
 class OpenAIToAnthropicStream(_StreamBase):
     """OpenAI chat-completion chunks in, Anthropic message events out."""
 
-    def __init__(self, model: str | None) -> None:
+    def __init__(self, model: str | None, input_tokens: int = 0) -> None:
         super().__init__(model)
+        self.estimate = input_tokens     # the prompt's size as guessed before the engine reports it
         self._started = False
         self._open: tuple[str, int] | None = None     # ("thinking"|"text"|"tool", anthropic index)
         self._next = 0
@@ -489,7 +490,7 @@ class OpenAIToAnthropicStream(_StreamBase):
         return [sse({"type": "message_start", "message": {
             "id": self._msg_id, "type": "message", "role": "assistant", "model": self.model,
             "content": [], "stop_reason": None, "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": 0}}}, "message_start")]
+            "usage": {"input_tokens": self.estimate, "output_tokens": 0}}}, "message_start")]
 
     def _close(self) -> list[bytes]:
         if self._open is None:
@@ -571,7 +572,8 @@ class OpenAIToAnthropicStream(_StreamBase):
         out = self._start() + self._close()
         self.stop_reason = OA_TO_AN_STOP.get(self._finish or "stop", "end_turn")
         out.append(sse({"type": "message_delta", "delta": {"stop_reason": self.stop_reason, "stop_sequence": None},
-                        "usage": {"output_tokens": self.tokens_out}}, "message_delta"))
+                        "usage": {"input_tokens": self.tokens_in or self.estimate,
+                                  "output_tokens": self.tokens_out}}, "message_delta"))
         out.append(sse({"type": "message_stop"}, "message_stop"))
         return out
 
@@ -652,17 +654,18 @@ class AnthropicToOpenAIStream(_StreamBase):
 
 
 def stream_translator(src: str, dst: str, model: str | None, include_usage: bool = False,
-                      rename: bool = False, strip_usage: bool = False) -> _StreamBase:
-    """`src` is the endpoint's dialect, `dst` the client's."""
+                      rename: bool = False, strip_usage: bool = False, input_tokens: int = 0) -> _StreamBase:
+    """`src` is the endpoint's dialect, `dst` the client's. `input_tokens` is the prompt's estimated
+    size, which an Anthropic client is told until the engine reports the real count."""
     if src == "responses":
         first = ResponsesToOpenAIStream(model, include_usage=include_usage or dst != "openai")
-        return first if dst == "openai" else Chain(first, stream_translator("openai", dst, model))
+        return first if dst == "openai" else Chain(first, stream_translator("openai", dst, model, input_tokens=input_tokens))
     if src == dst == "openai":
         return OpenAIPassthrough(model, rename, strip_usage)
     if src == dst == "anthropic":
         return AnthropicPassthrough(model, rename)
     if src == "openai" and dst == "anthropic":
-        return OpenAIToAnthropicStream(model)
+        return OpenAIToAnthropicStream(model, input_tokens)
     if src == "anthropic" and dst == "openai":
         return AnthropicToOpenAIStream(model, include_usage)
     raise ValueError(f"no translation {src} -> {dst}")

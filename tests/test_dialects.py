@@ -183,3 +183,28 @@ def test_reasoning_translates_to_thinking_and_back():
                "content_block_delta")
     (name, data, raw), = D.SSEParser().feed(ev)
     assert b"reasoning_content" in b"".join(t.feed(name, data, raw)) and t.has_content
+
+
+def _an_usage(tr, blob):
+    out = b""
+    for ev in D.SSEParser().feed(blob):
+        out += b"".join(tr.feed(*ev))
+    out += b"".join(tr.finish())
+    events = [(e, json.loads(d)) for e, d in parse_sse(out)]
+    start = [d for e, d in events if e == "message_start"][0]["message"]["usage"]
+    delta = [d for e, d in events if e == "message_delta"][0]["usage"]
+    return start, delta
+
+
+def test_stream_openai_to_anthropic_reports_input_tokens():
+    # Claude Code condenses its conversation by usage.input_tokens; zero meant it never did
+    tr = D.stream_translator("openai", "anthropic", "alias", input_tokens=1000)
+    start, delta = _an_usage(tr, _oa_chunks({"content": "hi"}, usage={"prompt_tokens": 1234, "completion_tokens": 2}))
+    assert start["input_tokens"] == 1000                     # the estimate, before the engine says
+    assert delta == {"input_tokens": 1234, "output_tokens": 2}  # the engine's count once it does
+
+
+def test_stream_openai_to_anthropic_estimate_without_usage():
+    tr = D.stream_translator("openai", "anthropic", "alias", input_tokens=500)
+    _, delta = _an_usage(tr, _oa_chunks({"content": "hi"}))
+    assert delta["input_tokens"] == 500

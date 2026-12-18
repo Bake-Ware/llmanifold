@@ -75,6 +75,12 @@ def _without_images(x):
     return x, 0
 
 
+def prompt_estimate(ctx) -> int:
+    """The prompt's estimated size for an Anthropic client, which reads the size of its conversation
+    from usage.input_tokens (Claude Code condenses by it); other clients get none."""
+    return estimate_tokens(ctx.body) if ctx.dialect == "anthropic" else 0
+
+
 def estimate_tokens(body: dict) -> int:
     parts, images = _without_images([body.get("system"), body.get("messages"), body.get("tools")])
     size = len(json.dumps(parts, default=str))
@@ -871,7 +877,8 @@ class Core:
                                               "finish_reason": data["choices"][0]["finish_reason"]}]}),
                   D.sse({**base, "choices": [], "usage": data["usage"]}), b"data: [DONE]\n\n"]
         tr = D.stream_translator("openai", ctx.dialect, ctx.requested, include_usage=ctx.include_usage,
-                                 rename=True, strip_usage=not ctx.include_usage)
+                                 rename=True, strip_usage=not ctx.include_usage,
+                                 input_tokens=prompt_estimate(ctx))
         outs: list[bytes] = []
         for ev in D.SSEParser().feed(b"".join(chunks)):
             outs += tr.feed(*ev)
@@ -917,7 +924,8 @@ class Core:
             else:
                 tr = D.stream_translator(src, ctx.dialect, ctx.requested,
                                          include_usage=ctx.include_usage, rename=True,
-                                         strip_usage=ep.stream_usage and not ctx.include_usage)
+                                         strip_usage=ep.stream_usage and not ctx.include_usage,
+                                         input_tokens=prompt_estimate(ctx))
             parser = D.SSEParser()
             held: list[bytes] = []
             first_deadline = t0 + (ctx.model.limit(ep.name, "first_token_timeout") or ep.first_token_timeout

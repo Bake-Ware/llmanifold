@@ -7,7 +7,8 @@
   // agent CLIs run on the llmanifold host: no address; only Claude Code takes a key (a `claude setup-token` token)
   const CLI_LABEL = { 'claude-code': 'claude code cli', 'codex-cli': 'codex cli', opencode: 'opencode cli' };
   const isCli = (d) => d in CLI_LABEL;
-  const where = (sp) => (isCli(sp.dialect) ? 'on this host' : sp.url);
+  const DECIDERS = ['systemone', 'decide'];     // engines that answer typed questions and nothing else
+  const where = (sp) => (sp.steps ? sp.steps.join(' → ') : isCli(sp.dialect) ? 'on this host' : sp.url);
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const num = (n) => (n == null ? '–' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'k' : n.toLocaleString());
   const secs = (ms) => (ms == null ? '–' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + ' s');
@@ -72,6 +73,8 @@
     overview: ['Overview', 'Alias flows, their models, and what each lane is doing'],
     requests: ['Requests', 'How much traffic, who served it, and how fast'],
     access: ['Models and tokens', 'What llmanifold can send requests to, and who may use it'],
+    test: ['Test', 'Send a real request to a flow or to one model, and see what comes back'],
+    setup: ['Setup', 'The CLIs and engines on this computer, and how llmanifold runs here'],
   };
   function show(v) {
     view = VIEWS[v] ? v : 'overview';
@@ -111,22 +114,77 @@
     if (!quota || !quota.length) return '';
     const span = (s) => (s >= 6 * 86400 ? 'weekly' : s >= 86400 ? Math.round(s / 86400) + '-day'
       : s >= 3600 ? Math.round(s / 3600) + '-hour' : s ? Math.round(s / 60) + '-minute' : '');
-    return quota.map((q) => {
+    const spans = quota.map((q) => span(q.window_seconds));
+    return quota.map((q, i) => {
       const left = Math.max(0, 100 - Math.round(q.used_percent)), secs = q.reset_at ? q.reset_at - Date.now() / 1000 : 0;
       const reset = secs > 0 ? `, resets in ${secs >= 172800 ? Math.round(secs / 86400) + 'd' : secs >= 3600 ? Math.round(secs / 3600) + 'h' : Math.max(1, Math.round(secs / 60)) + 'm'}` : '';
-      return `${left}% of ${span(q.window_seconds)} quota left${reset}`.replace('of  quota', 'of quota');
+      // two windows of one length (a week of everything, a week of one model): say which
+      const which = q.scope && (!spans[i] || spans.filter((s) => s === spans[i]).length > 1) ? `${spans[i]} ${q.scope}`.trim() : spans[i];
+      return `${left}% of ${which} quota left${reset}`.replace('of  quota', 'of quota');
     }).join(' · ');
   }
+  // What a chain does, step by step, with the models behind each step's flow.
+  const SEQ = {
+    transcribe: ['Speech to text', 'only if the request has speech'],
+    decide: ['Pick who answers', ''],
+    chat: ['Answer', ''],
+    speak: ['Text to speech', 'only if speech is asked for'],
+  };
+  const flowByName = (n) => status.models.find((m) => m.name === n) || status.models.find((m) => m.aliases.includes(n));
+  // In the chain dialog a step can name a model instead of a flow ("+name"): saving makes a flow for it.
+  function stepModels(flow, verb) {
+    if (flow.startsWith('+')) return { pool: status.endpoints.filter((e) => e.name === flow.slice(1)), fallback: [] };
+    const m = flowByName(flow), live = (names) => names.map((n) => status.endpoints.find((e) => e.name === n)).filter(Boolean);
+    // a flow can also hold engines that only transcribe or only decide: other work is never sent to those
+    const fits = (e) => {
+      if (DECIDERS.includes(e.dialect)) return verb === 'decide';
+      if (verb === 'speak') return e.sequence ? e.sequence[e.sequence.length - 1].verb === 'speak' : e.dialect !== 'whisper-cpp';
+      return true;
+    };
+    return m ? { pool: live(m.pool).filter(fits), fallback: live(m.fallback).filter(fits) } : { pool: [], fallback: [] };
+  }
+  const stepFlow = (flow) => (!flow ? '' : flow.startsWith('+') ? `new flow ${flow.slice(1)}` : `flow ${flow}`);
+  function stepWho(flow, verb) {
+    if (!flow) return '<i>not picked yet</i>';
+    const { pool, fallback } = stepModels(flow, verb);
+    const name = (e) => `<b>${esc(e.name)}</b>${e.sequence ? ' <i>(chain)</i>' : e.model && e.model !== e.name ? ` <i>(${esc(e.model)})</i>` : ''}`;
+    return (pool.map(name).join(' or ') || (fallback.length ? '' : '<b class="bad">no model</b>'))
+      + (fallback.length ? `${pool.length ? ', else ' : ''}${fallback.map(name).join(', else ')}` : '');
+  }
+  function stepState(chain, flow, verb) {
+    if (!flow) return '';
+    const { pool, fallback } = stepModels(flow, verb), all = [...pool, ...fallback], name = (flowByName(flow) || {}).name;
+    if (!all.some((e) => !['down', 'paused'].includes(laneState(e)))) return 'down';
+    return chain.inflight && all.some((e) => (e.flow_inflight || {})[name]) ? 'busy' : '';
+  }
+  function seqHtml(chain) {
+    const steps = chain.sequence.map((s, i) => {
+      const [title, note] = SEQ[s.verb];
+      const node = `<div class="seq-node ${stepState(chain, s.flow, s.verb)}"><span class="k">${i + 1} · ${title}</span>
+        <span class="who">${stepWho(s.flow, s.verb)}</span><small>${esc(stepFlow(s.flow))}</small>${note ? `<small>${note}</small>` : ''}</div>`;
+      const routes = !s.routes ? '' : `<ul class="seq-routes">${s.routes.map((r) => `<li class="${stepState(chain, r.to, 'chat')}">
+        <span class="chip amber">${esc(r.label)}</span><span class="to"><span class="who">${stepWho(r.to, 'chat')}</span>
+        <small>${esc([stepFlow(r.to), r.when && `when: ${r.when}`, r.default && 'used if unsure'].filter(Boolean).join(' · '))}</small></span></li>`).join('')}</ul>`;
+      return `<li class="seq-step">${node}${routes}</li>`;
+    }).join('');
+    return `<ol class="seq" aria-label="Steps of ${esc(chain.name)}">${steps}</ol>`;
+  }
+  const seqLines = (seq) => seq.map((s, i) => `<div>${i + 1}. ${SEQ[s.verb][0]}: ${s.routes
+    ? `${stepWho(s.flow, s.verb)}, then ${s.routes.map((r) => `${esc(r.label)} → ${stepWho(r.to, 'chat')}`).join(' / ')}`
+    : stepWho(s.flow, s.verb)}</div>`).join('');
   function laneHtml(e, flow, fallback) {
     const st = laneState(e);
     const tags = [e.metered ? 'paid' : '', fallback ? (e.overflow_at ? `fallback · helps at ${e.overflow_at} waiting` : 'fallback') : '',
-      e.dialect === 'anthropic' ? 'anthropic api' : '', CLI_LABEL[e.dialect] || '']
+      e.dialect === 'anthropic' ? 'anthropic api' : '', CLI_LABEL[e.dialect] || '',
+      e.steps ? `chain · ${e.inflight}/${e.max_concurrency} in use` : '']
       .filter(Boolean).join(' · ');
+    const asks = e.steps ? `${e.steps.length} step${e.steps.length === 1 ? '' : 's'}` : e.model || flow;
+    const asksTitle = e.steps ? 'The steps are drawn below' : e.model ? 'Model name sent to this engine' : 'Sends the name the client asked for';
     const pause = e.draining
       ? `<button class="small" data-resume="${esc(e.name)}">Resume</button>`
       : `<button class="small secondary" data-pause="${esc(e.name)}">Pause</button>`;
     const left = [balanceText(e.balance), quotaText(e.quota)].filter(Boolean).join(' · ');
-    const settings = `<button class="small secondary edit-only" data-edit-model="${esc(e.name)}">Settings</button>`;
+    const settings = `<button class="small secondary edit-only" data-edit-model="${esc(e.name)}">${e.steps ? 'Edit steps' : 'Settings'}</button>`;
     const fm = status.models.find((m) => m.name === flow) || {}, lim = (fm.limits || {})[e.name] || {};
     const own = [lim.max_concurrency ? `${(e.flow_inflight || {})[flow] || 0}/${lim.max_concurrency} from here` : '',
       lim.rate_limit ? `${lim.rate_limit}/min` : ''].filter(Boolean).join(' · ');
@@ -136,12 +194,12 @@
       aria-label="Remove ${esc(e.name)} from ${esc(flow)}" title="Remove from this flow">✕</button>`;
     return `<div class="lane ${st} ${fallback ? 'fallback' : ''}" data-lane="${esc(e.name)}">
       <span class="st" title="${st}"></span>
-      <span class="ln">${esc(e.name)}<span class="asks" title="${e.model ? 'Model name sent to this engine' : 'Sends the name the client asked for'}">(${esc(e.model || flow)})</span>${left ? `<em class="left">${esc(left)}</em>` : ''}<small>${esc([tags || `${e.inflight}/${e.max_concurrency} in use`, own].filter(Boolean).join(' · '))}</small></span>
+      <span class="ln">${esc(e.name)}<span class="asks" title="${esc(asksTitle)}">(${esc(asks)})</span>${left ? `<em class="left">${esc(left)}</em>` : ''}<small>${esc([tags || `${e.inflight}/${e.max_concurrency} in use`, own].filter(Boolean).join(' · '))}</small></span>
       <span class="now" title="${esc(laneNow(e, st))}">${esc(laneNow(e, st))}</span>
       ${e.inflight > 1 && e.tps_now
     ? `<span class="speed" title="All ${e.inflight} requests running on this model, added together${e.tps ? `; about ${e.tps} t/s each` : ''}">${e.tps_now.toFixed(1)} t/s<small>total of ${e.inflight}</small></span>`
     : `<span class="speed">${e.tps ? e.tps + ' t/s' : '–'}<small>${e.ttft ? 'first ' + e.ttft + 's' : num(e.requests) + ' served'}</small></span>`}
-      <span class="lane-act">${pause}${limits}${settings}${remove}</span></div>`;
+      <span class="lane-act">${pause}${limits}${settings}${remove}</span></div>${e.sequence ? seqHtml(e) : ''}`;
   }
   function drawPipes(row) {
     const cell = $('.pipes-cell', row), svg = $('svg.pipes', row), lanes = $('.lanes', row), intake = $('.intake', row);
@@ -171,7 +229,16 @@
     ];
     $('#tiles').innerHTML = tiles.map(([k, l, cls]) => `<div class="tile"><div class="k ${cls}">${k}</div><div class="l">${l}</div></div>`).join('');
     const byName = Object.fromEntries(s.endpoints.map((e) => [e.name, e]));
-    $('#manifold').innerHTML = s.models.map((m) => {
+    // which chains send work to a flow, by the names clients know those chains by
+    const stepOf = {};
+    for (const e of s.endpoints) {
+      const known = s.models.filter((m) => m.pool.includes(e.name) || m.fallback.includes(e.name)).map((m) => m.name);
+      for (const st of e.sequence || []) for (const f of [st.flow, ...(st.routes || []).map((r) => r.to)]) {
+        const to = (flowByName(f) || {}).name;
+        if (to) (stepOf[to] = stepOf[to] || new Set()), (known.length ? known : [e.name]).forEach((n) => stepOf[to].add(n));
+      }
+    }
+    const row = (m) => {
       const pool = m.pool.map((n) => byName[n]).filter(Boolean);
       const fb = m.fallback.map((n) => byName[n]).filter(Boolean);
       const chips = [
@@ -180,6 +247,7 @@
         m.context ? `<span class="chip">${num(m.context)} ctx</span>` : '',
         m.queued ? `<span class="chip amber">${m.queued} waiting</span>` : '',
         m.warning ? `<span class="chip warn" title="${esc(m.warning)}">paid for anyone</span>` : '',
+        stepOf[m.name] ? `<span class="chip" title="Clients can ask for it directly too">step in ${esc([...stepOf[m.name]].join(', '))}</span>` : '',
       ].join('');
       return `<div class="model-row" data-flow="${esc(m.name)}">
         <div class="intake"><span class="name">${esc(m.name)}</span>
@@ -194,7 +262,14 @@
         <div class="lanes">${pool.map((e) => laneHtml(e, m.name, false)).join('')}${fb.map((e) => laneHtml(e, m.name, true)).join('')}
           ${!pool.length && !fb.length ? '<div class="empty">No models in this flow.</div>' : ''}</div>
       </div>`;
-    }).join('') || `<div class="panel empty">No alias flows yet. ${canEdit() ? 'Create one with “New alias flow”.' : 'Add one to the config file.'}</div>`;
+    };
+    const chained = s.models.filter((m) => [...m.pool, ...m.fallback].some((n) => (byName[n] || {}).sequence));
+    const plain = s.models.filter((m) => !chained.includes(m));
+    const group = (title, list) => (list.length ? `<h3 class="flow-group">${title}</h3>${list.map(row).join('')}` : '');
+    $('#manifold').innerHTML = (chained.length
+      ? group('Chains: several models in order', chained) + group('Straight to a model', plain) : plain.map(row).join(''))
+      || `<div class="panel empty">No alias flows yet. ${s.setup_needed && canEdit() ? 'Start with <a href="#setup">Setup</a>: it finds the CLIs on this computer and adds their models.'
+      : canEdit() ? 'Create one with “New alias flow”.' : 'Add one to the config file.'}</div>`;
     $$('.model-row').forEach(drawPipes);
     $('#queue').innerHTML = s.queue.length
       ? s.queue.map((q) => `<div class="q"><span>${esc(q.model)}</span><span>${esc(q.priority)}</span><span>${q.waiting_s}s</span></div>`).join('')
@@ -464,10 +539,379 @@
     resizeT = setTimeout(() => { if (view === 'requests' && hist) drawCharts(); }, 150);
   });
 
+  // ------------------------------------------------------------- test
+  // Real requests from the browser, through the admin site's own test routes (same origin, no token).
+  let testKind = 'chat', testBusy = false, testKey = '', clip = null, recorder = null, live = null, audioUrl = null;
+  const canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+
+  function renderTest() {
+    const flows = status.models.map((m) => m.name), eps = status.endpoints.map((e) => e.name);
+    const key = JSON.stringify([flows, eps]);
+    if (key !== testKey) {
+      testKey = key;
+      const sel = $('#test-target'), was = sel.value;
+      sel.innerHTML = (flows.length ? `<optgroup label="Alias flows (what clients ask for)">${flows.map((n) => `<option value="m:${esc(n)}">${esc(n)}</option>`).join('')}</optgroup>` : '')
+        + (eps.length ? `<optgroup label="One model, skipping the flow">${eps.map((n) => `<option value="e:${esc(n)}">${esc(n)}</option>`).join('')}</optgroup>` : '');
+      if ([...sel.options].some((o) => o.value === was)) sel.value = was;
+    }
+    const none = !flows.length && !eps.length;
+    $$('#view-test .test-pane button, #test-target').forEach((b) => { if (none) b.disabled = true; });
+    $('#test-mic').hidden = canRecord || ['chat', 'speech', 'decision'].includes(testKind);
+    if (!canRecord) { $('#test-record').disabled = true; $('#test-chat-talk').disabled = true; }
+  }
+  function testTarget() {
+    const v = $('#test-target').value || '';
+    return v.startsWith('e:') ? { endpoint: v.slice(2), model: '' } : { model: v.slice(2) };
+  }
+  function testUrl(kind) {
+    const t = testTarget(), q = new URLSearchParams();
+    if (t.endpoint) q.set('endpoint', t.endpoint);
+    else if (kind === 'realtime') q.set('model', t.model);
+    const s = q.toString();
+    return `/api/test/${kind}${s ? '?' + s : ''}`;
+  }
+  function testOut(html, append = false) {
+    const o = $('#test-out');
+    o.hidden = false;
+    if (append) o.insertAdjacentHTML('beforeend', html); else o.innerHTML = html;
+    o.scrollTop = o.scrollHeight;
+  }
+  function testError(msg) {
+    const p = $('#test-error');
+    p.hidden = !msg;
+    p.textContent = msg || '';
+  }
+  function testReset() {
+    testError('');
+    $('#test-out').hidden = true;
+    $('#test-out').innerHTML = '';
+    $('#test-audio').hidden = true;
+    $('#test-meta').innerHTML = '';
+  }
+  function upstreamError(text, code) {
+    try {
+      const j = JSON.parse(text);
+      const e = j.error;
+      return (e && (e.message || e)) || j.message || `HTTP ${code}`;
+    } catch (_) { return text.slice(0, 300) || `HTTP ${code}`; }
+  }
+  async function testMeta() {
+    // the newest request llmanifold recorded for this page: who served it, how fast, what it cost
+    await new Promise((r) => setTimeout(r, 250));
+    const rows = await api('/api/requests?limit=5').catch(() => []);
+    const r = rows.find((x) => x.client === 'admin test');
+    if (!r) return;
+    const bits = [r.endpoint ? `served by <b>${esc(r.endpoint)}</b>` : 'no model served it', esc(r.kind || 'chat')];
+    if (r.ttft_ms != null) bits.push(`first reply ${secs(r.ttft_ms)}`);
+    bits.push(`total ${secs(r.duration_ms)}`);
+    if (r.tokens_in || r.tokens_out) bits.push(`${num(r.tokens_in)} in / ${num(r.tokens_out)} out tokens`);
+    if (r.fallback) bits.push('after a fallback');
+    $('#test-meta').innerHTML = bits.join(' · ') + (r.ok ? '' : ` <span class="bad">· ${esc(r.error || 'failed')}</span>`);
+  }
+  async function testRun(fn) {
+    if (testBusy) return;
+    testBusy = true;
+    testReset();
+    $$('#view-test .test-pane:not([data-pane=realtime]) button').forEach((b) => (b.disabled = true));
+    try { await fn(); } catch (e) { testError(e.message); }
+    testBusy = false;
+    $$('#view-test .test-pane:not([data-pane=realtime]) button').forEach((b) => (b.disabled = false));
+    if (!canRecord) { $('#test-record').disabled = true; $('#test-chat-talk').disabled = true; }
+    testMeta().catch(() => {});
+  }
+
+  // ---- audio helpers: everything a model is sent is 16-bit mono PCM, as a WAV file or raw
+  async function toPcm(blob, rate) {
+    const ctx = new AudioContext();
+    let buf;
+    try { buf = await ctx.decodeAudioData(await blob.arrayBuffer()); } finally { ctx.close(); }
+    const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(buf.duration * rate)), rate);
+    const src = off.createBufferSource();
+    src.buffer = buf;
+    src.connect(off.destination);
+    src.start();
+    const f = (await off.startRendering()).getChannelData(0);
+    const out = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++) out[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
+    return out;
+  }
+  function wavBlob(pcm, rate) {
+    const head = new DataView(new ArrayBuffer(44)), n = pcm.byteLength;
+    const tag = (at, s) => [...s].forEach((c, i) => head.setUint8(at + i, c.charCodeAt(0)));
+    tag(0, 'RIFF'); head.setUint32(4, 36 + n, true); tag(8, 'WAVEfmt ');
+    head.setUint32(16, 16, true); head.setUint16(20, 1, true); head.setUint16(22, 1, true);
+    head.setUint32(24, rate, true); head.setUint32(28, rate * 2, true); head.setUint16(32, 2, true); head.setUint16(34, 16, true);
+    tag(36, 'data'); head.setUint32(40, n, true);
+    return new Blob([head, pcm], { type: 'audio/wav' });
+  }
+  async function record(btn, done) {
+    if (recorder) { recorder.stop(); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { testError('The microphone is not available: ' + e.message); return; }
+    const chunks = [];
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = (e) => chunks.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      recorder = null;
+      btn.textContent = btn.dataset.idle;
+      try { await done(new Blob(chunks)); } catch (e) { testError(e.message); }
+    };
+    recorder.start();
+    btn.textContent = 'Stop recording';
+  }
+  function play(blob) {
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    audioUrl = URL.createObjectURL(blob);
+    const a = $('#test-audio');
+    a.src = audioUrl;
+    a.hidden = false;
+    a.play().catch(() => {});
+  }
+
+  // ---- chat: streamed, so a slow first token and the thinking are both visible
+  async function b64(blob) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  async function testChat(said) {
+    // `said`: a recorded clip to send in place of the typed message
+    const spoken = $('#test-chat-spoken').checked;
+    const content = said ? [{ type: 'input_audio', input_audio: { data: await b64(said), format: 'wav' } }] : $('#test-prompt').value;
+    const req = { model: testTarget().model, stream: !spoken, messages: [{ role: 'user', content }] };
+    if (spoken) Object.assign(req, { modalities: ['text', 'audio'], audio: { format: 'wav' } });
+    const r = await fetch(testUrl('chat'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req) });
+    if (!r.ok) throw new Error(upstreamError(await r.text(), r.status));
+    if (spoken) {
+      const msg = (((await r.json()).choices || [])[0] || {}).message || {};
+      const sound = msg.audio && msg.audio.data;
+      testOut(esc(msg.content || (msg.audio && msg.audio.transcript) || '') || '<span class="think">(no words in the reply)</span>');
+      if (sound) play(await (await fetch('data:audio/wav;base64,' + sound)).blob());
+      else testOut('\n<span class="think">(the reply carried no speech: this model or chain does not speak)</span>', true);
+      return;
+    }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '', think = '', text = '', failed = null;
+    const draw = () => testOut((think ? `<span class="think">${esc(think)}</span>\n` : '') + esc(text));
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line.startsWith('data:') || line.endsWith('[DONE]')) continue;
+        let j;
+        try { j = JSON.parse(line.slice(5)); } catch (_) { continue; }
+        if (j.error) { failed = j.error.message || String(j.error); continue; }
+        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+        think += d.reasoning_content || '';
+        text += d.content || '';
+        draw();
+      }
+    }
+    if (failed) throw new Error(failed);
+    if (!text && !think) testOut('<span class="think">(an empty reply)</span>');
+  }
+
+  // ---- transcription: a file, or a clip recorded here
+  async function testTranscribe() {
+    const file = clip || $('#test-file').files[0];
+    if (!file) throw new Error('Choose an audio file, or record one, first.');
+    const form = new FormData();
+    form.append('file', file, file.name || 'recording.wav');
+    form.append('model', testTarget().model);
+    const r = await fetch(testUrl('transcription'), { method: 'POST', body: form });
+    const body = await r.text();
+    if (!r.ok) throw new Error(upstreamError(body, r.status));
+    let shown = body;
+    try { const j = JSON.parse(body); shown = typeof j.text === 'string' ? j.text : JSON.stringify(j, null, 2); } catch (_) { /* plain text */ }
+    testOut(esc(shown.trim()) || '<span class="think">(no words heard)</span>');
+  }
+
+  // ---- decisions: one typed question, and how likely each answer is
+  async function testDecide() {
+    const type = $('#test-qtype').value;
+    const lines = $('#test-options').value.split('\n').map((l) => l.trim()).filter(Boolean);
+    const q = { type, instructions: $('#test-question').value };
+    if (type === 'score') q.criteria = lines;
+    if (type === 'choice') {
+      q.criteria = Object.fromEntries(lines.map((l) => {
+        const i = l.indexOf(':');
+        return i > 0 ? [l.slice(0, i).trim(), l.slice(i + 1).trim() || null] : [l, null];
+      }));
+    }
+    const body = { model: testTarget().model, state: $('#test-state').value, questions: { q } };
+    const r = await fetch(testUrl('decision'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const text = await r.text();
+    if (!r.ok) throw new Error(upstreamError(text, r.status));
+    const j = JSON.parse(text);
+    if (j.error) throw new Error(j.error.message || String(j.error));       // failed after a keepalive went out
+    const a = j.answers.q, pct = (p) => `${Math.round(p * 100)}%`;
+    const top = Math.max(...Object.values(a.probabilities));
+    testOut(Object.entries(a.probabilities).map(([k, p]) => `<div class="odds${p === top ? ' best' : ''}">
+        <span>${esc(a.legend ? `${k}: ${a.legend[k]}` : k)}</span><i><b style="width:${pct(p)}"></b></i><span>${a.confidence == null ? (p ? 'named' : '') : pct(p)}</span></div>`).join('')
+      + `<div class="think">${a.type === 'score' ? `score ${esc(Number(a.score).toFixed(2))} · ` : ''}${a.confidence == null
+        ? 'this model names an answer without saying how sure it is' : `confidence ${pct(a.confidence)}`}${a.unsure
+        ? ' · less sure than this flow asks for' : ''}</div>`);
+  }
+
+  // ---- speech
+  async function testSpeak() {
+    const body = { model: testTarget().model, input: $('#test-say').value };
+    if ($('#test-voice').value.trim()) body.voice = $('#test-voice').value.trim();
+    if ($('#test-format').value) body.response_format = $('#test-format').value;
+    const r = await fetch(testUrl('speech'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(upstreamError(await r.text(), r.status));
+    const type = r.headers.get('Content-Type') || '';
+    let blob = await r.blob();
+    const size = blob.size;
+    if (type.startsWith('audio/pcm') || type.startsWith('audio/l16')) {
+      // raw samples: a browser needs a header to play them
+      const rate = +((type.match(/rate=(\d+)/) || [])[1]) || 24000;
+      const raw = await blob.arrayBuffer();
+      const pcm = /float/.test(type) ? Int16Array.from(new Float32Array(raw), (v) => Math.max(-1, Math.min(1, v)) * 32767)
+        : new Int16Array(raw.slice(0, raw.byteLength & ~1));
+      blob = wavBlob(pcm, rate);
+    }
+    testOut(esc(`${type || 'no content type'}, ${num(size)} bytes`));
+    play(blob);
+  }
+
+  // ---- live voice: one session over a WebSocket; talk in turns, hear and read the replies
+  const LIVE_RATE = 24000;
+  function liveButtons() {
+    const on = !!live;
+    $('#test-live').textContent = on ? 'End the session' : 'Start a session';
+    $('#test-talk').disabled = !on || !canRecord;
+    $('#test-type').disabled = $('#test-type-send').disabled = !on;
+    $('#test-modes').disabled = on;
+  }
+  function liveEnd() {
+    if (!live) return;
+    const l = live;
+    live = null;
+    try { l.ws.close(); } catch (_) { /* already closed */ }
+    l.ctx.close().catch(() => {});
+    liveButtons();
+    testMeta().catch(() => {});
+  }
+  function livePlay(b64) {
+    const bin = atob(b64), pcm = new Int16Array(bin.length >> 1);
+    for (let i = 0; i < pcm.length; i++) pcm[i] = (bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8)) << 16 >> 16;
+    if (!pcm.length) return;
+    const buf = live.ctx.createBuffer(1, pcm.length, live.outRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const src = live.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(live.ctx.destination);
+    live.at = Math.max(live.at, live.ctx.currentTime + 0.05);
+    src.start(live.at);
+    live.at += buf.duration;
+  }
+  function liveStart() {
+    testReset();
+    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + testUrl('realtime'));
+    live = { ws, ctx: new AudioContext(), at: 0, outRate: LIVE_RATE, heard: 0, open: false };
+    liveButtons();
+    testOut('<span class="think">connecting…</span>\n');
+    ws.onopen = () => {
+      live.open = true;
+      const session = { type: 'realtime', audio: { input: { format: { type: 'audio/pcm', rate: LIVE_RATE } } } };
+      if ($('#test-modes').value) session.output_modalities = $('#test-modes').value.split(',');
+      ws.send(JSON.stringify({ type: 'session.update', session }));
+    };
+    ws.onmessage = (m) => {
+      if (!live || live.ws !== ws || typeof m.data !== 'string') return;
+      let ev;
+      try { ev = JSON.parse(m.data); } catch (_) { return; }
+      const t = ev.type || '';
+      if (t === 'session.created' || t === 'session.updated') {
+        const rate = ev.session && ev.session.audio && ev.session.audio.output && ev.session.audio.output.format && ev.session.audio.output.format.rate;
+        if (rate) live.outRate = rate;
+        if (t === 'session.created') testOut(`<span class="think">session open${ev.session && ev.session.model ? ' on ' + esc(ev.session.model) : ''}. ${canRecord ? 'Press Talk, speak, press it again.' : 'Type a message.'}</span>\n`);
+      } else if (/(output_text|audio_transcript|\.text)\.delta$/.test(t)) testOut(esc(ev.delta || ''), true);
+      else if (/audio\.delta$/.test(t)) { live.heard += 1; livePlay(ev.delta || ''); }
+      else if (t === 'conversation.item.input_audio_transcription.completed') testOut(`<span class="you">you: ${esc(ev.transcript || '')}</span>\n`, true);
+      else if (t === 'response.done') { testOut(live.heard ? ' <span class="think">(spoken)</span>\n' : '\n', true); live.heard = 0; }
+      else if (t === 'error') testError((ev.error && ev.error.message) || 'the session reported an error');
+    };
+    ws.onclose = (e) => {
+      if (live && live.ws === ws) {
+        if (!live.open) testError('The session could not be opened. The model may not offer live sessions; see Requests for the reason.');
+        else testOut(`<span class="think">session ended${e.reason ? ': ' + esc(e.reason) : ''}</span>\n`, true);
+        liveEnd();
+      }
+    };
+  }
+  function liveSay(pcm) {
+    if (!live) return;
+    const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), step = 9600;   // 200 ms a message
+    for (let i = 0; i < bytes.length; i += step) {
+      live.ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: btoa(String.fromCharCode(...bytes.subarray(i, i + step))) }));
+    }
+    live.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+    live.ws.send(JSON.stringify({ type: 'response.create' }));
+    testOut(`<span class="you">you: (${(pcm.length / LIVE_RATE).toFixed(1)} s of speech)</span>\n`, true);
+  }
+  function liveType() {
+    const text = $('#test-type').value.trim();
+    if (!live || !text) return;
+    live.ws.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }));
+    live.ws.send(JSON.stringify({ type: 'response.create' }));
+    testOut(`<span class="you">you: ${esc(text)}</span>\n`, true);
+    $('#test-type').value = '';
+  }
+
+  $('#test-kinds').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button[data-kind]');
+    if (!b) return;
+    testKind = b.dataset.kind;
+    $$('#test-kinds button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    $$('#view-test .test-pane').forEach((p) => (p.hidden = p.dataset.pane !== testKind));
+    if (testKind !== 'realtime') liveEnd();
+    testReset();
+    renderTest();
+  });
+  $('#test-target').addEventListener('change', () => { liveEnd(); testReset(); });
+  $('#test-chat').addEventListener('click', () => testRun(() => testChat()));
+  $('#test-decide').addEventListener('click', () => testRun(testDecide));
+  $('#test-qtype').addEventListener('change', (ev) => { $('#test-options').hidden = ev.target.value === 'noul'; });
+  $('#test-chat-talk').addEventListener('click', (ev) => {
+    testError('');
+    record(ev.currentTarget, async (blob) => {
+      const clipped = wavBlob(await toPcm(blob, 16000), 16000);
+      await testRun(() => testChat(clipped));
+    });
+  });
+  $('#test-transcribe').addEventListener('click', () => testRun(testTranscribe));
+  $('#test-speak').addEventListener('click', () => testRun(testSpeak));
+  $('#test-file').addEventListener('change', () => { clip = null; $('#test-clip').textContent = ''; });
+  $('#test-record').addEventListener('click', (ev) => {
+    testError('');
+    record(ev.currentTarget, async (blob) => {
+      const pcm = await toPcm(blob, 16000);
+      clip = wavBlob(pcm, 16000);
+      $('#test-file').value = '';
+      $('#test-clip').textContent = `recorded ${(pcm.length / 16000).toFixed(1)} s`;
+    });
+  });
+  $('#test-live').addEventListener('click', () => (live ? liveEnd() : liveStart()));
+  $('#test-talk').addEventListener('click', (ev) => record(ev.currentTarget, async (blob) => liveSay(await toPcm(blob, LIVE_RATE))));
+  $('#test-type-send').addEventListener('click', liveType);
+  $('#test-type').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') liveType(); });
+
   // ------------------------------------------------------------- models and tokens
   function epKind(spec) {
     const out = [];
+    if (spec.steps) return '<span class="chip amber">chain</span>' + (spec.fallback ? ' <span class="chip">fallback only</span>' : '');
     out.push(spec.metered ? '<span class="chip warn">paid</span>' : '<span class="chip">local</span>');
+    if (DECIDERS.includes(spec.dialect)) out.push('<span class="chip">decisions</span>');
+    if (spec.dialect === 'whisper-cpp') out.push('<span class="chip">speech to text</span>');
     if (spec.fallback) out.push('<span class="chip">fallback only</span>');
     if (spec.dialect === 'anthropic') out.push('<span class="chip">anthropic api</span>');
     if (isCli(spec.dialect)) out.push(`<span class="chip">${CLI_LABEL[spec.dialect]}</span>`);
@@ -502,8 +946,8 @@
       const e = live[n] || {};
       const st = e.name ? laneState(e) : 'unknown';
       return `<tr>
-        <td class="wrap"><b>${esc(n)}</b><div class="chain">${sp.provider ? 'from ' + esc(sp.provider) : esc(where(sp))}</div></td>
-        <td class="mono">${esc(sp.model || 'client’s name')}</td>
+        <td class="wrap"><b>${esc(n)}</b><div class="chain">${e.sequence ? seqLines(e.sequence) : sp.provider ? 'from ' + esc(sp.provider) : esc(where(sp))}</div></td>
+        <td class="mono">${sp.steps ? 'its steps’ flows' : esc(sp.model || 'client’s name')}</td>
         <td>${epKind(sp)}</td>
         <td><span class="state ${st}"><span class="st"></span>${st}</span></td>
         <td class="chain wrap">${sp.flows.length ? esc(sp.flows.join(', ')) : 'no flows'}</td>
@@ -535,6 +979,9 @@
   // ------------------------------------------------------------- model dialog (add / edit)
   const PRESETS = {
     local: { name: '', url: 'http://127.0.0.1:8080', dialect: 'openai', model: '', max_concurrency: 1, probe: 'llamacpp', metered: false, fallback: false },
+    whisper: { name: 'whisper', url: 'http://127.0.0.1:8080', dialect: 'whisper-cpp', model: '', max_concurrency: 1, probe: 'models', metered: false, fallback: false },
+    decide: { name: 'decide', url: 'http://127.0.0.1:8000', dialect: 'decide', model: '', max_concurrency: 1, probe: 'models', metered: false, fallback: false },
+    jev: { name: 'jev', url: 'https://api.typesafe.ai', dialect: 'systemone', model: '', max_concurrency: 4, probe: 'models', metered: true, fallback: false },
     deepseek: { name: 'deepseek', url: 'https://api.deepseek.com', dialect: 'openai', model: 'deepseek-chat', max_concurrency: 8, context: 131072, probe: 'models', metered: true, fallback: true, overflow_at: 5, first_token_timeout: 30 },
     anthropic: { name: 'anthropic', url: 'https://api.anthropic.com', dialect: 'anthropic', model: '', max_concurrency: 4, context: 200000, probe: 'none', metered: true, fallback: false },
     openai: { name: 'openai', url: 'https://api.openai.com', dialect: 'openai', model: '', max_concurrency: 8, probe: 'models', metered: true, fallback: false },
@@ -553,6 +1000,7 @@
     }
     if (String(f.elements.url.value).startsWith('cli://')) f.elements.url.value = '';
     for (const k of ['metered', 'fallback']) if (k in v) f.elements[k].checked = !!v[k];
+    if ('voices' in v) f.elements.voices.value = Object.entries(v.voices || {}).map(([a, b]) => `${a}=${b}`).join(', ');
     syncLogin();
   }
   function syncLogin() {
@@ -563,6 +1011,8 @@
     $$('.own-conn', f).forEach((el) => { el.hidden = !!via; });
     f.elements.url.required = !via && !cli;
     $('#from-hint').hidden = !via;
+    // only an OpenAI-style engine can be asked to speak
+    $('#voices-field').hidden = via ? (cfg.providers[via] || {}).dialect !== 'openai' : f.elements.dialect.value !== 'openai';
     if (via) return;
     $('#preset-field').hidden = !!editing;
     $('#url-field').hidden = cli;
@@ -607,7 +1057,7 @@
         service_tier: sp.service_tier || '', rate_limit: sp.rate_limit || '' });
       f.elements.key.placeholder = sp.key_set ? 'saved; leave blank to keep it' : 'sk-…';
     } else {
-      fillModelForm({ overflow_at: '', login: '', first_token_timeout: '', reasoning_effort: '', service_tier: '', rate_limit: '', ...PRESETS.local });
+      fillModelForm({ overflow_at: '', login: '', first_token_timeout: '', reasoning_effort: '', service_tier: '', rate_limit: '', voices: {}, ...PRESETS.local });
       f.elements.key.placeholder = 'sk-…';
       if (from) {
         const pv = cfg.providers[from];
@@ -668,6 +1118,15 @@
       reasoning_effort: el.reasoning_effort.value || null, service_tier: el.service_tier.value.trim() || null,
       rate_limit: el.rate_limit.value ? Number(el.rate_limit.value) : null,
     };
+    if (!$('#voices-field').hidden) {
+      body.voices = {};
+      for (const pair of el.voices.value.split(',')) {
+        const [from, to] = pair.split('=').map((x) => x.trim());
+        if (!from && !to) continue;
+        if (!from || !to) { formError(f, `Voice names are written as asked=own, e.g. alloy=female; “${pair.trim()}” is not.`); return; }
+        body.voices[from] = to;
+      }
+    }
     if (via) {     // the connection, health check and cost come from the provider
       for (const k of ['url', 'dialect', 'login', 'probe', 'metered']) delete body[k];
       body.provider = via;
@@ -949,6 +1408,7 @@
     $('#keep-old-name').hidden = true;
     f.elements.queue_timeout.value = m.queue_timeout;
     f.elements.background_max_lanes.value = m.background_max_lanes ?? '';
+    f.elements.min_confidence.value = m.min_confidence ?? '';
     f.elements.allow_metered_unauthenticated.checked = !!m.allow_metered_unauthenticated;
     $('#settings-dialog').showModal();
   }
@@ -962,6 +1422,7 @@
         name, aliases, default: el.default.checked,
         queue_timeout: Number(el.queue_timeout.value) || 120,
         background_max_lanes: el.background_max_lanes.value ? Number(el.background_max_lanes.value) : null,
+        min_confidence: el.min_confidence.value ? Number(el.min_confidence.value) : null,
         allow_metered_unauthenticated: el.allow_metered_unauthenticated.checked,
       }, 'PUT');
       $('#settings-dialog').close();
@@ -972,6 +1433,163 @@
     $('#keep-old-name').hidden = ev.target.value.trim() === ev.target.form.dataset.flow;
   });
   $('#add-model').addEventListener('click', () => openModelDialog(null).catch((e) => banner(e.message)));
+
+  // ------------------------------------------------------------- chain dialog (add / edit)
+  // A chain is a model whose work is done by other flows, one step each.
+  const STEP = {
+    transcribe: { title: 'Speech to text', flow: 'Transcribe with', opts: [['language', 'Language', 'e.g. en; blank: detect it'], ['prompt', 'Words to expect', 'names and terms, optional']] },
+    decide: { title: 'Let a model pick who answers', flow: 'The model that picks', opts: [['prompt', 'Guidance for picking', 'optional, e.g. Prefer the quick one when unsure.']] },
+    chat: { title: 'Answer', flow: 'Answer with', opts: [['system', 'Instruction for this step', 'optional']] },
+    speak: { title: 'Text to speech', flow: 'Speak with', opts: [['voice', 'Voice', 'when the client names none'], ['format', 'Format', 'when the client names none, e.g. wav']] },
+  };
+  let chainSteps = [], chainEditing = null;
+  const CHAIN_TEMPLATES = {
+    voice: ['transcribe', 'chat', 'speak'], pick: ['decide'], voicepick: ['transcribe', 'decide', 'speak'],
+  };
+  const newStep = (verb, routes) => ({ verb, flow: '', options: {}, routes: verb === 'decide' ? routes || [{ label: '', to: '', when: '' }, { label: '', to: '', when: '' }] : [] });
+  const flowSelect = (attr, cur) => {
+    const opt = (v, text) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(text)}</option>`;
+    const names = status.models.map((m) => m.name);
+    const flows = status.models.map((m) => opt(m.name, `${m.name} (${[...m.pool, ...m.fallback].join(', ') || 'no models'})`));
+    if (cur && !cur.startsWith('+') && !names.includes(cur)) flows.unshift(opt(cur, cur));
+    // a model whose name no flow answers to yet can be picked as it is
+    const models = status.endpoints.filter((e) => !e.steps && !flowByName(e.name)).map((e) => opt('+' + e.name, e.name));
+    return `<select ${attr} required><option value="">Pick who does it…</option>
+      ${flows.length ? `<optgroup label="Flows (and their models)">${flows.join('')}</optgroup>` : ''}
+      ${models.length ? `<optgroup label="Models (makes a flow of the same name)">${models.join('')}</optgroup>` : ''}</select>`;
+  };
+  function drawChainPreview() {
+    $('#chain-preview-field').hidden = !chainSteps.length;
+    $('#chain-preview').innerHTML = !chainSteps.length ? '' : seqHtml({ name: 'this chain', inflight: 0, sequence: chainSteps.map((s) => ({
+      verb: s.verb, flow: s.flow,
+      routes: s.verb === 'decide' ? s.routes.map((r, i) => ({ label: r.label || '?', to: r.to, when: r.when, default: !i })) : null })) });
+  }
+  function chainFromConfig(raw) {
+    return (raw || []).map((s) => {
+      const verb = Object.keys(STEP).find((v) => v in s);
+      const step = { verb, flow: s[verb], options: {}, routes: [] };
+      for (const [k] of STEP[verb].opts) if (s[k] != null) step.options[k] = String(s[k]);
+      if (verb === 'decide') {
+        step.routes = Object.entries(s.routes || {}).map(([label, r]) => (typeof r === 'string' ? { label, to: r, when: '' } : { label, to: r.to, when: r.when || '' }));
+        // the first route is the one used when the answer names none
+        const i = step.routes.findIndex((r) => r.label === s.default);
+        if (i > 0) step.routes.unshift(...step.routes.splice(i, 1));
+      }
+      return step;
+    });
+  }
+  function chainToConfig() {
+    return chainSteps.map((s) => {
+      const name = (flow) => flow.replace(/^\+/, '');
+      const out = { [s.verb]: name(s.flow) };
+      if (s.verb === 'decide') {
+        out.routes = {};
+        for (const r of s.routes) out.routes[r.label.trim()] = r.when.trim() ? { to: name(r.to), when: r.when.trim() } : name(r.to);
+      }
+      for (const [k, v] of Object.entries(s.options)) if (String(v).trim()) out[k] = String(v).trim();
+      return out;
+    });
+  }
+  function renderChain() {
+    $('#chain-steps').innerHTML = chainSteps.map((s, i) => {
+      const def = STEP[s.verb];
+      const routes = s.verb !== 'decide' ? '' : `<div class="field"><span>Choices <span class="opt">a short label, the flow it goes to, and when to pick it. The first is used when the model's answer names none.</span></span>
+          ${s.routes.map((r, j) => `<div class="chain-route" data-route="${j}">
+            <input data-r="label" value="${esc(r.label)}" placeholder="label, e.g. code" required pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*" aria-label="Label">
+            ${flowSelect('data-r="to" aria-label="Goes to"', r.to)}
+            <input data-r="when" value="${esc(r.when)}" placeholder="when to pick it, e.g. programming work" aria-label="When to pick it">
+            <button type="button" class="small icon" data-del-route="${j}" aria-label="Remove this choice" ${s.routes.length < 2 ? 'disabled' : ''}>✕</button></div>`).join('')}
+          <div><button type="button" class="small secondary" data-add-route>Add a choice</button></div></div>`;
+      return `<div class="chain-step" data-step="${i}">
+        <header><b>${i + 1}. ${def.title}</b><span>
+          ${s.verb === 'chat' || s.verb === 'decide' ? `<button type="button" class="small icon" data-up-step aria-label="Move this step up" ${i && ['chat', 'decide'].includes(chainSteps[i - 1].verb) ? '' : 'disabled'}>↑</button>` : ''}
+          <button type="button" class="small icon" data-del-step aria-label="Remove this step">✕</button></span></header>
+        <label class="field">${def.flow} ${flowSelect('data-s="flow"', s.flow)}</label>
+        ${routes}
+        <div class="${def.opts.length > 1 ? 'row2' : ''}">${def.opts.map(([k, label, hint]) => `<label class="field">${label} <span class="opt">${hint}</span>
+          <input data-o="${k}" value="${esc(s.options[k] || '')}"></label>`).join('')}</div></div>`;
+    }).join('');
+    const has = (v) => chainSteps.some((s) => s.verb === v);
+    $('[data-add-step=transcribe]').disabled = has('transcribe');
+    $('[data-add-step=speak]').disabled = has('speak');
+    $('#chain-templates').hidden = !!(chainEditing || chainSteps.length);
+    drawChainPreview();
+  }
+  $('#chain-steps').addEventListener('input', (ev) => {
+    const el = ev.target, box = el.closest('.chain-step');
+    if (!box) return;
+    const s = chainSteps[+box.dataset.step], row = el.closest('.chain-route');
+    if (row && el.dataset.r) s.routes[+row.dataset.route][el.dataset.r] = el.value;
+    else if (el.dataset.s) s[el.dataset.s] = el.value;
+    else if (el.dataset.o) s.options[el.dataset.o] = el.value;
+    drawChainPreview();
+  });
+  $('#chain-form').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    const box = b.closest('.chain-step'), i = box ? +box.dataset.step : -1, d = b.dataset;
+    if (d.template) {
+      chainSteps = CHAIN_TEMPLATES[d.template].map((v) => newStep(v, [
+        { label: 'quick', to: '', when: 'short or simple questions' }, { label: 'hard', to: '', when: 'code, math or long reasoning' }]));
+    } else if (d.addStep) {
+      const step = newStep(d.addStep);
+      // hearing comes first and speaking last, whatever order they are added in
+      const end = chainSteps.length - (chainSteps.length && chainSteps[chainSteps.length - 1].verb === 'speak' ? 1 : 0);
+      chainSteps.splice(d.addStep === 'transcribe' ? 0 : d.addStep === 'speak' ? chainSteps.length : end, 0, step);
+    } else if ('delStep' in d) chainSteps.splice(i, 1);
+    else if ('upStep' in d) chainSteps.splice(i - 1, 0, ...chainSteps.splice(i, 1));
+    else if ('addRoute' in d) chainSteps[i].routes.push({ label: '', to: '', when: '' });
+    else if (d.delRoute) chainSteps[i].routes.splice(+d.delRoute, 1);
+    else return;
+    renderChain();
+  });
+  async function openChainDialog(name) {
+    const f = $('#chain-form');
+    f.reset();
+    formError(f, '');
+    cfg = await api('/api/config');
+    chainEditing = name || null;
+    const sp = name ? cfg.endpoints[name] : null;
+    $('#chain-title').textContent = name ? `Edit ${name}` : 'New chain';
+    $('#chain-save').textContent = name ? 'Save changes' : 'Create chain';
+    f.elements.name.value = name || '';
+    f.elements.name.readOnly = !!name;
+    f.elements.max_concurrency.value = sp ? sp.max_concurrency : 16;
+    $('#chain-flow-field').hidden = !!name;
+    chainSteps = sp ? chainFromConfig(sp.chain) : [];
+    renderChain();
+    $('#chain-dialog').showModal();
+  }
+  $('#chain-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const f = ev.target, name = chainEditing || f.elements.name.value.trim();
+    if (!chainSteps.length) { formError(f, 'Add at least one step.'); return; }
+    for (const s of chainSteps) {
+      const labels = s.routes.map((r) => r.label.trim().toLowerCase());
+      if (new Set(labels).size !== labels.length) { formError(f, 'Each choice needs a label of its own.'); return; }
+    }
+    const withFlow = !chainEditing && f.elements.flow.checked;
+    if (withFlow && status.models.some((m) => m.name === name || m.aliases.includes(name))) {
+      formError(f, `There is already a flow that answers to ${name}. Pick another name, or untick the box and add the chain to a flow yourself.`);
+      return;
+    }
+    const body = { chain: chainToConfig(), max_concurrency: Number(f.elements.max_concurrency.value) || 16 };
+    const picked = new Set(chainSteps.flatMap((s) => [s.flow, ...s.routes.map((r) => r.to)]).filter((n) => n.startsWith('+')).map((n) => n.slice(1)));
+    if (withFlow && picked.has(name)) { formError(f, `A step needs a flow named ${name} for that model. Pick another name for the chain.`); return; }
+    try {
+      for (const n of picked) if (!flowByName(n)) await post('/api/flows', { name: n, pool: [n] });
+      if (picked.size) await tick();       // so that a second try, after an error below, finds them made
+      if (chainEditing) await post(`/api/endpoints/${enc(name)}`, body, 'PUT');
+      else {
+        await post('/api/endpoints', { name, ...body });
+        chainEditing = name;       // it exists now: a second try at the flow must not add it again
+        if (withFlow) await post('/api/flows', { name, pool: [name] });
+      }
+      $('#chain-dialog').close();
+      await tick();
+    } catch (e) { formError(f, e.message); }
+  });
+  $$('[data-new-chain]').forEach((b) => b.addEventListener('click', () => openChainDialog(null).catch((e) => banner(e.message))));
 
   // ------------------------------------------------------------- actions
   document.addEventListener('click', async (ev) => {
@@ -1016,7 +1634,8 @@
         if (!(await confirmAction(`Delete the ${d.deleteFlow} flow?`, `Clients asking for ${d.deleteFlow} or its other names will get “unknown model”. Its models stay.`, 'Delete flow', true))) return;
         await api(`/api/flows/${enc(d.deleteFlow)}`, { method: 'DELETE' });
       } else if (d.editModel) {
-        await openModelDialog(d.editModel);
+        const chain = (status.endpoints.find((e) => e.name === d.editModel) || {}).steps;
+        await (chain ? openChainDialog(d.editModel) : openModelDialog(d.editModel));
         return;
       } else if (d.deleteModel) {
         const sp = cfg && cfg.endpoints[d.deleteModel];
@@ -1057,13 +1676,211 @@
     } catch (e) { banner(e.message); }
   });
 
+  // ------------------------------------------------------------- setup
+  // Drawn when the view opens, not on every poll: a redraw would undo ticks and names being typed.
+  let setupData = null, sysData = null, setupLoaded = false;
+  let engines = null;                 // model servers found: at the usual addresses, then the ones asked for
+  const enginesAsked = [];
+  const olderShown = new Set(), ticks = new Map();    // ticks: what the person chose, over what was suggested
+  function cliHtml(c) {
+    const state = !c.installed ? ['not installed', 'warn'] : c.problem ? ['can’t be used', 'warn'] : c.logged_in === false ? ['not signed in', 'warn'] : ['ready', ''];
+    const head = `<div class="cli-head"><b>${esc(c.label)}</b><span class="chip ${state[1]}">${state[0]}</span>
+      ${c.version ? `<span class="chip">v${esc(c.version)}</span>` : ''}<span class="chain">${esc(c.path || '')}</span></div>`;
+    if (!c.installed) return `<div class="cli">${head}<p class="muted">Not found on this computer. <a href="${esc(c.install)}" target="_blank" rel="noopener">Install it</a>, sign in, then Check again.</p></div>`;
+    if (c.problem) return `<div class="cli">${head}<p class="muted">${esc(c.problem)}. Then Check again.</p></div>`;
+    if (c.logged_in === false) return `<div class="cli">${head}<p class="muted">Installed, but not signed in. Run <code>${esc(c.sign_in)}</code> in a terminal, then Check again.</p></div>`;
+    if (!c.models.length) return `<div class="cli">${head}<p class="muted">It listed no models. If it isn’t signed in yet, run <code>${esc(c.sign_in)}</code>, then Check again.</p></div>`;
+    const older = c.models.filter((m) => m.legacy).length, open = olderShown.has(c.dialect);
+    const rows = c.models.filter((m) => open || !m.legacy).map((m) => `<tr class="${m.legacy ? 'older' : ''} ${m.exists ? 'there' : ''}" data-id="${esc(m.id)}">
+      <td><input type="checkbox" data-pick aria-label="Add ${esc(m.label)}" ${(ticks.has(c.dialect + ' ' + m.id) ? ticks.get(c.dialect + ' ' + m.id) : m.suggested) && !m.exists ? 'checked' : ''} ${m.exists ? 'disabled' : ''}></td>
+      <td><b>${esc(m.label)}</b>${m.exists ? ' <span class="chip">added</span>' : ''}</td>
+      <td><input data-name value="${esc(m.name)}" aria-label="Name for ${esc(m.label)}" ${m.exists ? 'disabled' : ''}></td>
+      <td class="chain wrap">${m.aliases.length ? esc(m.aliases.join(', ')) : '–'}</td>
+      <td class="mono">${esc(m.model)}</td>
+      <td>${m.efforts.length && !m.exists ? `<select data-effort aria-label="Reasoning for ${esc(m.label)}"><option value="">CLI’s default</option>${m.efforts.map((e) => `<option ${e === m.reasoning_effort ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select>` : '–'}</td></tr>`).join('');
+    return `<div class="cli" data-cli="${esc(c.dialect)}">${head}
+      <div class="cli-opts"><span>Provider <b>${esc(c.provider.name)}</b> ${c.provider.exists ? '(already added)' : '(new)'}</span>
+        <label>Requests at once <input type="number" min="1" max="64" data-at-once value="${c.provider.max_concurrency || 3}" ${c.provider.exists ? 'disabled' : ''}></label></div>
+      <div class="table-wrap"><table class="grid">
+        <thead><tr><th></th><th>Model</th><th>Name clients ask for</th><th>Also answers to</th><th>Asks the CLI for</th><th>Reasoning</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+      ${older ? `<button class="small ghost" data-older="${esc(c.dialect)}">${open ? 'Hide' : 'Show'} ${older} older model${older === 1 ? '' : 's'}</button>` : ''}</div>`;
+  }
+  function engineHtml(e) {
+    const head = `<div class="cli-head"><b>${esc(e.label || 'Engine')}</b>${e.error ? '<span class="chip warn">no answer</span>'
+      : `<span class="chip">${e.dialect === 'whisper-cpp' ? 'speech to text' : 'OpenAI-style API'}</span>`}<span class="chain">${esc(e.url)}</span></div>`;
+    if (e.error) return `<div class="cli">${head}<p class="muted">${esc(e.error[0].toUpperCase() + e.error.slice(1))}. Is it running, and is that its address?</p></div>`;
+    if (!e.models.length) return `<div class="cli">${head}<p class="muted">It answered, but listed no models. Load one in it, then Check again.</p></div>`;
+    const rows = e.models.map((m) => `<tr class="${m.exists ? 'there' : ''}" data-id="${esc(m.id)}">
+      <td><input type="checkbox" data-pick aria-label="Add ${esc(m.label)}" ${(ticks.has(e.url + ' ' + m.id) ? ticks.get(e.url + ' ' + m.id) : m.suggested) && !m.exists ? 'checked' : ''} ${m.exists ? 'disabled' : ''}></td>
+      <td class="wrap"><b>${esc(m.label)}</b>${m.exists ? ' <span class="chip">added</span>' : ''}</td>
+      <td><input data-name value="${esc(m.name)}" aria-label="Name for ${esc(m.label)}" ${m.exists ? 'disabled' : ''}></td>
+      <td class="chain">${esc(m.takes || (e.dialect === 'whisper-cpp' ? 'audio in' : '–'))}</td></tr>`).join('');
+    return `<div class="cli" data-engine="${esc(e.url)}">${head}
+      <div class="cli-opts"><label>Requests at once <input type="number" min="1" max="64" data-at-once value="1"></label></div>
+      <div class="table-wrap"><table class="grid">
+        <thead><tr><th></th><th>Model</th><th>Name clients ask for</th><th>Besides text</th></tr></thead>
+        <tbody>${rows}</tbody></table></div></div>`;
+  }
+  function enginePicks() {
+    return $$('#setup-engines .cli[data-engine]').map((el) => {
+      const e = engines.find((x) => x.url === el.dataset.engine);
+      const models = $$('tbody tr', el).filter((tr) => $('[data-pick]', tr).checked && !$('[data-pick]', tr).disabled).map((tr) => {
+        const m = e.models.find((x) => x.id === tr.dataset.id);
+        return { model: m.model, name: $('[data-name]', tr).value.trim() };
+      });
+      return { url: e.url, dialect: e.dialect, max_concurrency: Number($('[data-at-once]', el).value) || 1, models };
+    }).filter((e) => e.models.length);
+  }
+  function drawEngines() {
+    $('#setup-engines').innerHTML = engines.map(engineHtml).join('')
+      || '<div class="empty">None answered at the usual addresses on this computer. If one is running, enter its address above.</div>';
+    syncSetup();
+  }
+  async function loadEngines() {
+    // the usual addresses in one request, then each address the person asked about
+    const lists = await Promise.all([api('/api/setup/engines'),
+      ...enginesAsked.map((u) => api('/api/setup/engines?url=' + enc(u)).catch((e) => ({ engines: [{ url: u, label: '', error: e.message }] })))]);
+    const seen = new Set();
+    engines = lists.flatMap((l) => l.engines).reverse().filter((e) => !seen.has(e.url) && seen.add(e.url)).reverse();
+    drawEngines();
+  }
+  $('#engine-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const f = ev.target, url = f.elements.url.value.trim(), b = $('button', f);
+    if (!url) return;
+    b.disabled = true;
+    try {
+      const got = (await api('/api/setup/engines?url=' + enc(url))).engines;
+      for (const e of got) {
+        if (!enginesAsked.includes(e.url)) enginesAsked.push(e.url);
+        engines = [...(engines || []).filter((x) => x.url !== e.url), e];
+      }
+      f.reset();
+      drawEngines();
+    } catch (e) { banner(e.message); } finally { b.disabled = false; }
+  });
+  function setupPicks() {
+    return $$('#setup-clis .cli[data-cli]').map((el) => {
+      const c = setupData.clis.find((x) => x.dialect === el.dataset.cli);
+      const models = $$('tbody tr', el).filter((tr) => $('[data-pick]', tr).checked && !$('[data-pick]', tr).disabled).map((tr) => {
+        const m = c.models.find((x) => x.id === tr.dataset.id), eff = $('[data-effort]', tr);
+        return { id: m.id, model: m.model, name: $('[data-name]', tr).value.trim(), aliases: m.aliases, reasoning_effort: eff ? eff.value || null : null };
+      });
+      return { dialect: c.dialect, max_concurrency: Number($('[data-at-once]', el).value) || null, models };
+    }).filter((c) => c.models.length);
+  }
+  function syncSetup() {
+    const n = (setupData ? setupPicks().reduce((k, c) => k + c.models.length, 0) : 0)
+      + (engines ? enginePicks().reduce((k, e) => k + e.models.length, 0) : 0);
+    $('#setup-apply').disabled = !n;
+    $('#setup-apply').textContent = n ? `Set up ${n} model${n === 1 ? '' : 's'}` : 'Set up the ticked models';
+    if (!$('#setup-note').dataset.done) {
+      $('#setup-note').textContent = n
+        ? `Adds ${n === 1 ? 'it' : 'each'} to llmanifold with a route of ${n === 1 ? 'its' : 'its own'}, so clients can ask for ${n === 1 ? 'it' : 'them'} by the name${n === 1 ? '' : 's'} shown.`
+        : 'Tick a model above to set it up.';
+    }
+  }
+  function drawSetup() {
+    $('#setup-clis').innerHTML = setupData.clis.map(cliHtml).join('');
+    syncSetup();
+  }
+  function drawSystem() {
+    const s = sysData, a = s.autostart, row = (title, text, button) => `<div class="sys-row"><div><b>${title}</b><p class="muted">${text}</p></div>${button || ''}</div>`;
+    const startText = a.supported && s.service ? 'llmanifold runs here as a service, which starts by itself. This shows its tray icon each time you sign in.'
+      : a.supported ? 'Runs llmanifold with its tray icon each time you sign in to this computer.'
+      : s.platform === 'darwin' ? 'Not available on macOS yet. Start it yourself with <code>llmanifold tray</code>.'
+        : 'Needs the tray app: <code>pip install "llmanifold[tray]"</code>, then start it with <code>llmanifold tray</code>.';
+    $('#setup-system').innerHTML = [
+      row('Start when I sign in', startText, a.supported ? `<button class="${a.enabled ? 'secondary' : ''}" data-autostart="${a.enabled ? 0 : 1}">${a.enabled ? 'Turn off' : 'Turn on'}</button>` : ''),
+      row('Tray icon', s.tray.running ? 'Running: the icon by the clock shows what is left of each plan and can pause models, restart or quit.'
+        : s.tray.available ? 'Not part of this llmanifold, which was started without it. <code>llmanifold tray</code> shows an icon for it.'
+          : 'Not installed: <code>pip install "llmanifold[tray]"</code> adds an icon by the clock and starting with the session.'),
+      row('Who can reach the API', (s.api_local ? 'Only programs on this computer.' : 'Any device that can reach this computer on the network.')
+        + ` Clients here use <code>${esc(s.api_url)}</code>.` + (!s.api_local && s.open_flows.length ? ` <span class="bad">Open to anyone who can reach it: ${esc(s.open_flows.join(', '))}.</span>` : ''),
+      `<button class="secondary edit-only" data-listen="${s.api_local ? 'network' : 'local'}">${s.api_local ? 'Let other devices in…' : 'This computer only'}</button>`),
+      row('Files', `Config <code>${esc(s.config || 'none')}</code><br>Data and log <code>${esc(s.data_dir)}</code>`),
+    ].join('');
+  }
+  async function renderSetup(refresh = false) {
+    setupLoaded = true;
+    const found = loadEngines().catch((e) => { $('#setup-engines').innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
+    [setupData, sysData] = await Promise.all([api('/api/setup' + (refresh ? '?refresh=1' : '')), api('/api/system')]);
+    drawSetup();
+    drawSystem();
+    await found;
+  }
+  $('#view-setup').addEventListener('change', (ev) => {
+    const box = ev.target.closest('[data-pick]');
+    if (box) ticks.set((box.closest('.cli').dataset.cli || box.closest('.cli').dataset.engine) + ' ' + box.closest('tr').dataset.id, box.checked);
+    syncSetup();
+  });
+  $('#view-setup').addEventListener('input', syncSetup);
+  $('#view-setup').addEventListener('click', async (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    try {
+      if (b.id === 'setup-refresh') {
+        b.disabled = true;
+        delete $('#setup-note').dataset.done;
+        try { await renderSetup(true); } finally { b.disabled = false; }
+      } else if (b.dataset.older) {
+        olderShown.has(b.dataset.older) ? olderShown.delete(b.dataset.older) : olderShown.add(b.dataset.older);
+        drawSetup();
+      } else if (b.id === 'setup-apply') {
+        const err = $('#setup-error');
+        err.hidden = true;
+        b.disabled = true;
+        try {
+          const r = await post('/api/setup', { clis: setupPicks(), engines: enginePicks() });
+          const names = r.added.flows.length ? r.added.flows : r.added.endpoints;
+          $('#setup-note').dataset.done = '1';
+          $('#setup-note').innerHTML = names.length
+            ? `<span class="good">Set up ${esc(names.join(', '))}.</span> Clients can ask for ${names.length === 1 ? 'it' : 'them'} now. <a href="#test">Try one on the Test page</a>, or change the routes under <a href="#access">Models and tokens</a>.`
+            : 'Nothing new: those are already set up.';
+          status = await api('/api/status');
+          await renderSetup();
+        } catch (e) {
+          err.hidden = false;
+          err.textContent = e.message;
+          syncSetup();
+        }
+      } else if (b.dataset.autostart) {
+        await post('/api/system/autostart', { enabled: b.dataset.autostart === '1' });
+        sysData = await api('/api/system');
+        drawSystem();
+      } else if (b.dataset.listen === 'network') {
+        formError($('#listen-form'), '');
+        $('#listen-dialog').showModal();
+      } else if (b.dataset.listen === 'local') {
+        await post('/api/system/listen', { api: 'local' });
+        sysData = await api('/api/system');
+        drawSystem();
+      }
+    } catch (e) { banner(e.message); }
+  });
+  $('#listen-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    try {
+      const r = await post('/api/system/listen', { api: 'network', require_tokens: f.elements.require_tokens.checked });
+      $('#listen-dialog').close();
+      sysData = await api('/api/system');
+      drawSystem();
+      if (r.restart) banner('Saved. Restart llmanifold for the API to listen on the new address.');
+    } catch (e) { formError(f, e.message); }
+  });
+
   // ------------------------------------------------------------- polling
+  let firstLook = true;
   async function refreshView(force = false) {
     if (!status) return;
     try {
       if (view === 'overview') renderOverview();
       else if (view === 'requests') await renderRequests(force);
       else if (view === 'access') await renderAccess();
+      else if (view === 'test') renderTest();
+      else if (view === 'setup' && (force || !setupLoaded)) await renderSetup();
     } catch (e) { banner(e.message); }
   }
   async function tick() {
@@ -1075,6 +1892,8 @@
       $('#who').textContent = who.ip;
       $('#ver').textContent = 'v' + status.version;
       window.manifoldArt?.setLoad(status.endpoints.reduce((n, e) => n + (e.inflight || 0), 0));
+      if (firstLook && status.setup_needed && !location.hash) location.hash = '#setup';   // nothing to route to yet
+      firstLook = false;
       if (status.reload_error) banner('The config file has an error, so the previous config is still in use: ' + status.reload_error);
       else if (!status.editable) banner('llmanifold can’t write its config file, so models and flows can only be changed by editing it.');
       if (!$$('dialog').some((d) => d.open)) await refreshView();

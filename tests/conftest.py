@@ -28,6 +28,8 @@ class FakeState:
     max_active: int = 0
     bodies: list = field(default_factory=list)
     headers: list = field(default_factory=list)
+    serves: list | None = None  # what /v1/models lists; [] is a server with no such list
+    front: str | None = None    # the page at /, for a server that has one
 
 
 def _sse(obj, event=None):
@@ -121,10 +123,107 @@ def fake_openai(state: FakeState) -> web.Application:
         return web.json_response({"busy": state.active > 0, "queued": 0})
 
     async def models(req):
-        return web.json_response({"object": "list", "data": [{"id": "fake"}]})
+        if state.serves == []:
+            return web.json_response({"error": "File Not Found"}, status=404)
+        return web.json_response({"object": "list", "data": state.serves or [{"id": "fake"}]})
+
+    async def front(req):
+        if state.front is None:
+            return web.Response(status=404)
+        return web.Response(text=state.front, content_type="text/html")
+
+    # ---- speech: transcripts, audio and live sessions, as an OpenAI-style engine serves them
+    async def transcribe(req: web.Request):
+        form = await req.post()
+        f = form["file"]
+        seen = {"path": req.path, "file": f.file.read(), "filename": f.filename, "content_type": f.content_type,
+                "fields": [(k, v) for k, v in form.items() if k != "file"]}
+        state.bodies.append(seen)
+        state.headers.append(dict(req.headers))
+        await asyncio.sleep(state.delay)
+        if state.mode == "500":
+            return web.json_response({"error": {"message": "boom"}}, status=500)
+        if state.mode == "badreq":
+            return web.json_response({"error": {"message": "Only 'json' response_format is supported"}}, status=400)
+        if dict(seen["fields"]).get("response_format") == "text":
+            return web.Response(text=state.text, content_type="text/plain")
+        return web.json_response({"text": state.text,
+                                  "usage": {"type": "tokens", "input_tokens": 12, "output_tokens": 5}})
+
+    async def speak(req: web.Request):
+        body = await req.json()
+        state.bodies.append(body)
+        state.headers.append(dict(req.headers))
+        if state.mode == "500":
+            return web.json_response({"error": {"message": "boom"}}, status=500)
+        if state.mode == "badreq":
+            return web.json_response({"error": {"message": "unknown voice"}}, status=400)
+        resp = web.StreamResponse(headers={"Content-Type": "audio/pcm;rate=24000;encoding=signed-int;bits=16"})
+        await resp.prepare(req)
+        for i in range(4):
+            await resp.write(bytes([i]) * 1000)
+            if state.mode == "midfail" and i == 1:
+                req.transport.close()
+                return resp
+            await asyncio.sleep(state.chunk_delay)
+        return resp
+
+    async def live(req: web.Request):
+        state.headers.append(dict(req.headers))
+        state.bodies.append({"query": list(req.query.items())})
+        if state.mode == "500":
+            return web.json_response({"error": {"message": "boom"}}, status=500)
+        offered = [p.strip() for p in req.headers.get("Sec-WebSocket-Protocol", "").split(",") if p.strip()]
+        ws = web.WebSocketResponse(protocols=() if state.mode == "plain" else offered)
+        await ws.prepare(req)
+        state.active += 1
+        state.max_active = max(state.max_active, state.active)
+        try:
+            await ws.send_json({"type": "session.created", "session": {"model": req.query.get("model")}})
+            async for msg in ws:
+                if msg.type == web.WSMsgType.BINARY:
+                    await ws.send_bytes(msg.data[::-1])
+                    continue
+                ev = json.loads(msg.data)
+                if ev.get("type") == "response.create":
+                    await ws.send_json({"type": "response.output_text.delta", "delta": state.text})
+                    await ws.send_json({"type": "response.done", "response": {
+                        "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 4}}})
+                elif ev.get("type") == "hangup":
+                    break
+                else:
+                    await ws.send_json({"type": "echo", "of": ev})
+        finally:
+            state.active -= 1
+        return ws
+
+    async def inference(req: web.Request):
+        """whisper.cpp's own server: its form, and its way of wording a transcript."""
+        form = await req.post()
+        fields = {k: v for k, v in form.items() if k != "file"}
+        state.bodies.append({"path": req.path, "file": form["file"].file.read(), "fields": fields})
+        if state.mode == "500":
+            return web.json_response({"error": "model not loaded"}, status=500)
+        words = state.text.split(" ")
+        raw = " " + " ".join(words[:2]) + "\n " + " ".join(words[2:]) + "\n"
+        fmt = fields.get("response_format")
+        if fmt == "text":
+            return web.Response(text=raw, content_type="text/html")
+        if fmt == "verbose_json":
+            return web.json_response({"task": "transcribe", "language": "english", "duration": 11.0, "text": raw,
+                                      "segments": [{"id": 0, "text": raw, "start": 0.0, "end": 10.4, "words": [
+                                          {"word": " " + w, "start": i, "end": i + 0.5, "probability": 0.9}
+                                          for i, w in enumerate(words)]}]})
+        return web.json_response({"text": raw})
 
     app = web.Application()
     app.router.add_post("/v1/chat/completions", chat)
+    app.router.add_post("/inference", inference)
+    app.router.add_get("/", front)
+    app.router.add_post("/v1/audio/transcriptions", transcribe)
+    app.router.add_post("/v1/audio/translations", transcribe)
+    app.router.add_post("/v1/audio/speech", speak)
+    app.router.add_get("/v1/realtime", live)
     async def completions(req):
         return web.json_response({"choices": [{"text": "legacy"}]})
 

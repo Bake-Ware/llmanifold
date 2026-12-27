@@ -22,3 +22,9 @@ def test_openai_and_tool_result_pictures_count_too():
 
 def test_text_is_still_counted():
     assert estimate_tokens({"messages": [{"role": "user", "content": "x" * 35_000}]}) >= 10_000
+
+
+def test_speech_counts_as_speech_not_its_base64():
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "input_audio", "input_audio": {"format": "wav", "data": BIG}}]}]}
+    assert IMAGE_TOKENS <= estimate_tokens(body) < IMAGE_TOKENS + 200

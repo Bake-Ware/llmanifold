@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import os
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,14 @@ import yaml
 # responses: OpenAI Responses API (upstream only). The last three are agent CLIs run on this host
 # (llmanifold.harness): no URL, signed in the way the CLI is.
 HARNESS_DIALECTS = ("claude-code", "codex-cli", "opencode")
-DIALECTS = ("openai", "anthropic", "responses", *HARNESS_DIALECTS)
+# whisper-cpp: the whisper.cpp server's own upload form (speech to text only).
+# systemone, decide: engines that only answer typed questions with probabilities (llmanifold.decision).
+DIALECTS = ("openai", "anthropic", "responses", "whisper-cpp", "systemone", "decide", *HARNESS_DIALECTS)
+# An endpoint can also be a chain: steps that each go to a flow, instead of an address.
+CHAIN = "chain"
+CHAIN_VERBS = ("transcribe", "decide", "chat", "speak")
+CHAIN_OPTIONS = {"transcribe": ("language", "prompt"), "decide": ("routes", "default", "prompt"),
+                 "chat": ("system",), "speak": ("voice", "format")}
 LOGINS = ("chatgpt",)
 PROBES = ("none", "models", "strata", "llamacpp")
 TRIGGERS = ("connect", "timeout", "slow", "5xx", "429", "4xx", "context", "empty", "schema", "queue")
@@ -87,6 +95,13 @@ class Endpoint:
                                    # mode, checks the reply and asks again if it doesn't fit. Default: emulate for DeepSeek
     headers: dict[str, str] = field(default_factory=dict)
     provider: str | None = None    # take the URL, key or sign-in (and defaults) from this provider
+    voices: dict[str, str] = field(default_factory=dict)   # speech: voice a client asks for -> this engine's
+                                                           # name for it; "*" stands for any other
+    chain: list | None = None      # instead of a url: steps, each sent to a flow (see Step)
+
+    @cached_property
+    def steps(self) -> list["Step"]:
+        return parse_chain(self.chain, self.name) if self.chain is not None else []
 
     @property
     def account(self) -> str:
@@ -118,6 +133,78 @@ class Endpoint:
 
 
 @dataclass
+class Step:
+    """One step of a chain endpoint.
+
+    transcribe: speech to text.   chat: text to text.   speak: text to speech.
+    decide: ask a flow which of `routes` fits the request, then chat with the flow that route names."""
+    verb: str
+    flow: str
+    options: dict = field(default_factory=dict)
+    routes: dict[str, dict] = field(default_factory=dict)   # decide: label -> {"to": flow, "when": hint}
+
+    @property
+    def default(self) -> str:
+        return self.options.get("default") or next(iter(self.routes))
+
+    def flows(self) -> list[str]:
+        return [self.flow, *[r["to"] for r in self.routes.values()]]
+
+    def text(self) -> str:
+        if self.verb == "decide":
+            return f"decide ({self.flow}): " + " / ".join(f"{k} -> {r['to']}" for k, r in self.routes.items())
+        return f"{self.verb} ({self.flow})"
+
+    def view(self) -> dict:
+        """The step as the dashboard draws it: who does it and, for a decision, where it can lead."""
+        out = {"verb": self.verb, "flow": self.flow}
+        if self.verb == "decide":
+            out["routes"] = [{"label": k, "to": r["to"], "when": r["when"], "default": k == str(self.default)}
+                             for k, r in self.routes.items()]
+        return out
+
+
+def parse_chain(raw, name: str) -> list[Step]:
+    what = f"endpoint {name!r}: chain"
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{what} must be a list of steps")
+    steps: list[Step] = []
+    for i, d in enumerate(raw, 1):
+        if not isinstance(d, dict):
+            raise ConfigError(f"{what} step {i} must be a mapping such as {{chat: a-flow}}")
+        verbs = [k for k in d if k in CHAIN_VERBS]
+        if len(verbs) != 1:
+            raise ConfigError(f"{what} step {i} needs exactly one of {CHAIN_VERBS}")
+        verb = verbs[0]
+        if not isinstance(d[verb], str) or not d[verb]:
+            raise ConfigError(f"{what} step {i}: {verb} must name a flow")
+        extra = set(d) - {verb} - set(CHAIN_OPTIONS[verb])
+        if extra:
+            raise ConfigError(f"{what} step {i} ({verb}): unknown keys {sorted(map(str, extra))}; "
+                              f"it takes {CHAIN_OPTIONS[verb] or 'none'}")
+        step = Step(verb, d[verb], {k: v for k, v in d.items() if k != verb and k != "routes"})
+        if verb == "decide":
+            routes = d.get("routes")
+            if not isinstance(routes, dict) or not routes:
+                raise ConfigError(f"{what} step {i} (decide) needs routes: a label for each flow to choose from")
+            for label, to in routes.items():
+                r = {"to": to} if isinstance(to, str) else dict(to) if isinstance(to, dict) else {}
+                if not isinstance(r.get("to"), str) or set(r) - {"to", "when"}:
+                    raise ConfigError(f"{what} step {i}: route {label!r} must be a flow name, or "
+                                      "{to: flow, when: a hint for the deciding model}")
+                step.routes[str(label)] = {"to": r["to"], "when": str(r.get("when") or "")}
+            if step.options.get("default") is not None and str(step.options["default"]) not in step.routes:
+                raise ConfigError(f"{what} step {i}: default {step.options['default']!r} is not one of its routes")
+        steps.append(step)
+    verbs = [s.verb for s in steps]
+    if verbs.count("transcribe") > 1 or ("transcribe" in verbs and verbs[0] != "transcribe"):
+        raise ConfigError(f"{what} can transcribe once, as its first step")
+    if verbs.count("speak") > 1 or ("speak" in verbs and verbs[-1] != "speak"):
+        raise ConfigError(f"{what} can speak once, as its last step")
+    return steps
+
+
+@dataclass
 class Model:
     name: str
     pool: list[str]                                  # first-choice endpoints, shared by load
@@ -133,6 +220,7 @@ class Model:
     context: int | None = None                       # advertised context (default: smallest in pool)
     input_modalities: list[str] | None = None        # advertised in /v1/models, e.g. [text, image]
     description: str = ""
+    min_confidence: float | None = None              # decisions: answers less sure than this (0-1) go to the fallbacks
     limits: dict[str, dict] = field(default_factory=dict)   # endpoint -> {max_concurrency, overflow_at,
                                                             # first_token_timeout} for this flow only
 
@@ -152,6 +240,9 @@ class Webhook:
 class Admin:
     # Who may use the admin listener. Anyone allowed here has full control.
     allow_from: list[str] = field(default_factory=lambda: ["127.0.0.0/8", "::1/128"])
+    # Domain names the admin site is opened by, e.g. behind a proxy. IP addresses, localhost and
+    # names without a dot always work; any other name is refused (see apps._our_name).
+    hosts: list[str] = field(default_factory=list)
 
     def _nets(self, items: list[str]):
         out = []
@@ -184,6 +275,7 @@ class Config:
     webhooks: list[Webhook] = field(default_factory=list)
     admin: Admin = field(default_factory=Admin)
     priority_header: str = "X-LLManifold-Priority"
+    default_auth: str = "open"           # open | token: for flows that don't say
     default_model: str | None = None     # used when a request names no model, or one we don't know
     path: str | None = None
 
@@ -200,9 +292,39 @@ class Config:
         return None
 
 
+def _check_chains(cfg: Config) -> None:
+    """Every flow a chain names exists, and no chain leads back to itself."""
+    def reaches(flow: str, seen: tuple[str, ...]) -> None:
+        m = cfg.resolve(flow)
+        for name in [*m.pool, *m.fallback]:
+            ep = cfg.endpoints[name]
+            if ep.chain is None:
+                continue
+            if name in seen:
+                loop = " -> ".join([*seen[seen.index(name):], name])
+                raise ConfigError(f"endpoint {name!r}: its chain leads back to itself ({loop})")
+            for step in ep.steps:
+                for f in step.flows():
+                    reaches(f, (*seen, name))
+
+    for name, ep in cfg.endpoints.items():
+        if ep.chain is None:
+            continue
+        for i, step in enumerate(ep.steps, 1):
+            for f in step.flows():
+                if cfg.resolve(f) is None:
+                    raise ConfigError(f"endpoint {name!r}: chain step {i} ({step.verb}) names {f!r}, "
+                                      "which is not a flow or an alias of one")
+    for name, ep in cfg.endpoints.items():
+        if ep.chain is not None:
+            for step in ep.steps:
+                for f in step.flows():
+                    reaches(f, (name,))
+
+
 def _hostport(value: str, what: str) -> str:
     host, sep, port = str(value).rpartition(":")
-    if not sep or not port.isdigit():
+    if not sep or not port.isdecimal() or int(port) > 65535:
         raise ConfigError(f"{what}: expected host:port, got {value!r}")
     return value
 
@@ -249,6 +371,9 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
     cfg.health_interval = float(raw.get("health_interval", cfg.health_interval))
     cfg.priority_header = str(raw.get("priority_header", cfg.priority_header))
     cfg.default_model = raw.get("default_model") or None
+    cfg.default_auth = raw.get("default_auth") or "open"
+    if cfg.default_auth not in ("open", "token"):
+        raise ConfigError("default_auth must be open or token")
 
     pv_keys = set(Provider.__dataclass_fields__) - {"name"}
     for name, d in (raw.get("providers") or {}).items():
@@ -267,6 +392,18 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
     ep_keys = set(Endpoint.__dataclass_fields__) - {"name"}
     for name, d in (raw.get("endpoints") or {}).items():
         d = _take(dict(d or {}), Endpoint, name, ep_keys, "endpoint")
+        if d.get("chain") is not None:
+            # a chain has no address of its own: each step goes to a flow, which has its own endpoints
+            own = sorted(set(d) - {"chain", "max_concurrency", "fallback", "overflow_at", "rate_limit"})
+            if own:
+                raise ConfigError(f"endpoint {name!r}: a chain takes its connection from its steps; drop {own}")
+            d = {"max_concurrency": 16, **d, "url": "chain://", "dialect": CHAIN, "probe": "none"}
+            ep = Endpoint(name=name, **d)
+            ep.steps        # validates the steps; the flows they name are checked once flows are read
+            if not isinstance(ep.max_concurrency, int) or ep.max_concurrency < 1:
+                raise ConfigError(f"endpoint {name!r}: max_concurrency must be >= 1")
+            cfg.endpoints[name] = ep
+            continue
         if d.get("provider") is not None:
             pv = cfg.providers.get(d["provider"])
             if pv is None:
@@ -287,6 +424,9 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
                               f"rename it or give it provider: {name}")
         ep.url = _base_url(ep.url)
         _check_connection(ep, "endpoint")
+        if not isinstance(ep.voices, dict) or not all(isinstance(k, str) and isinstance(v, str) and v
+                                                      for k, v in ep.voices.items()):
+            raise ConfigError(f"endpoint {name!r}: voices must map the names clients use to this engine's voices")
         if ep.reasoning_effort is not None and ep.reasoning_effort not in REASONING_EFFORTS:
             raise ConfigError(f"endpoint {name!r}: reasoning_effort must be one of {REASONING_EFFORTS}")
         if ep.max_concurrency < 1:
@@ -302,6 +442,7 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
     for name, d in (raw.get("models") or {}).items():
         d = _take(dict(d or {}), Model, name, model_keys, "model")
         d.setdefault("pool", [])
+        d.setdefault("auth", cfg.default_auth)
         if isinstance(d.get("fallback_on"), (list, tuple)):
             # YAML reads a bare 429 as an int
             d["fallback_on"] = tuple(str(t) for t in d["fallback_on"])
@@ -311,6 +452,9 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
                 raise ConfigError(f"model {name!r}: unknown fallback trigger {t!r} (known: {TRIGGERS})")
         if m.auth not in ("open", "token"):
             raise ConfigError(f"model {name!r}: auth must be open or token")
+        if m.min_confidence is not None and (isinstance(m.min_confidence, bool) or not isinstance(
+                m.min_confidence, (int, float)) or not 0 < m.min_confidence <= 1):
+            raise ConfigError(f"model {name!r}: min_confidence must be a number above 0, up to 1")
         if not m.pool and not m.fallback:
             raise ConfigError(f"model {name!r}: needs a pool or a fallback")
         for ep in [*m.pool, *m.fallback]:
@@ -341,6 +485,7 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
             m.context = min(ctxs) if ctxs else None
         cfg.models[name] = m
 
+    _check_chains(cfg)
     if cfg.default_model and cfg.resolve(cfg.default_model) is None:
         raise ConfigError(f"default_model {cfg.default_model!r} is not a model or alias")
 
@@ -357,13 +502,15 @@ def parse(raw: dict[str, Any], path: str | None = None) -> Config:
     _take(dict(a), Admin, "admin", admin_keys, "section")
     cfg.admin = Admin(**a)
     cfg.admin._nets(cfg.admin.allow_from)
+    if not isinstance(cfg.admin.hosts, list) or not all(isinstance(h, str) and h for h in cfg.admin.hosts):
+        raise ConfigError("admin: hosts must be a list of names, e.g. [llm.example.com]")
     return cfg
 
 
 def load(path: str | os.PathLike) -> Config:
     p = Path(path)
     try:
-        raw = yaml.safe_load(p.read_text()) or {}
+        raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as e:
         raise ConfigError(f"{p}: {e}") from None
     return parse(raw, str(p))

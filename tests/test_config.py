@@ -52,3 +52,8 @@ def test_default_model():
     raw["default_model"] = "ghost"
     with pytest.raises(ConfigError, match="default_model"):
         parse(raw)
+
+
+def test_a_port_that_does_not_exist_is_rejected():
+    with pytest.raises(ConfigError, match="listen"):
+        parse({**_base(), "listen": {"api": "127.0.0.1:184010"}})

@@ -1,7 +1,11 @@
 """Command line: run the server, check a config, poke a running instance.
 
-    llmanifold serve  -c config.yaml
-    llmanifold check  -c config.yaml
+    llmanifold serve  [-c config.yaml] [--open]
+    llmanifold tray   [-c config.yaml]      # the same, with a tray icon and no console (pip install 'llmanifold[tray]')
+    llmanifold check  [-c config.yaml]
+
+With no -c: $LLMANIFOLD_CONFIG, else ./config.yaml when there is one, else this user's own
+config, which a first `serve` or `tray` writes (see llmanifold.host).
     llmanifold ctl status | endpoints | models | queue | requests [N] | drain NAME | undrain NAME | reload
     llmanifold rook-caps          # custom-cap definitions for a build-167 Rook worker
 """
@@ -11,16 +15,15 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import shutil
 import sys
 import urllib.error
 import urllib.request
 
-from . import __version__
+from . import __version__, host
 from .config import ConfigError, load
 
-DEFAULT_ADMIN = os.environ.get("LLMANIFOLD_ADMIN", "http://127.0.0.1:1240")
+DEFAULT_ADMIN = host.DEFAULT_ADMIN
 
 
 def _admin(url: str, path: str, method: str = "GET", body: dict | None = None):
@@ -115,7 +118,7 @@ def cmd_rook_caps(args) -> int:
 
 def cmd_check(args) -> int:
     try:
-        cfg = load(args.config)
+        cfg = load(host.resolve_config(args.config))
     except (ConfigError, OSError) as e:
         print(f"config error: {e}", file=sys.stderr)
         return 1
@@ -130,28 +133,59 @@ def cmd_serve(args) -> int:
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        cfg = load(args.config)
+        cfg = load(host.resolve_config(args.config, create=True))
     except (ConfigError, OSError) as e:
         print(f"config error: {e}", file=sys.stderr)
         return 1
     from .apps import serve
+
+    def ready(core) -> None:
+        url = host.local_url(cfg.admin_listen, "/#setup" if not cfg.endpoints else "/")
+        logging.getLogger("llmanifold").info("admin site: %s", url)
+        if args.open:
+            import webbrowser
+            webbrowser.open(url)
+
     try:
-        asyncio.run(serve(cfg))
+        asyncio.run(serve(cfg, on_ready=ready))
     except KeyboardInterrupt:
         pass
+    except OSError as e:      # most often: the port is taken, by another llmanifold or something else
+        print(f"couldn't start: {e}\n(api {cfg.api_listen}, admin {cfg.admin_listen}; "
+              "is llmanifold already running?)", file=sys.stderr)
+        return 1
     return 0
 
 
+def cmd_tray(args) -> int:
+    if not host.tray_available():
+        print("the tray app needs two more packages: pip install 'llmanifold[tray]'", file=sys.stderr)
+        return 1
+    from .tray import run
+    return run(args.config, startup=args.startup, open_browser=not args.no_open, attach=args.attach)
+
+
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="llmanifold", description="One front door for many LLM endpoints.")
+    p = argparse.ArgumentParser(prog="llmanifold", description="One front door for many LLM endpoints.",
+                                epilog="With no -c: $LLMANIFOLD_CONFIG, else ./config.yaml if there is one, else "
+                                       f"{host.default_config()} (written on a first start).")
     p.add_argument("--version", action="version", version=f"llmanifold {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="run the server")
-    s.add_argument("-c", "--config", default=os.environ.get("LLMANIFOLD_CONFIG", "config.yaml"))
+    s.add_argument("-c", "--config", help="config file (default: see llmanifold --help)")
     s.add_argument("--log-level", default="info")
+    s.add_argument("--open", action="store_true", help="open the admin site in a browser once it is up")
     s.set_defaults(func=cmd_serve)
+    y = sub.add_parser("tray", help="run the server with a tray icon and no console window")
+    y.add_argument("-c", "--config")
+    y.add_argument("--startup", action="store_true",
+                   help="started with the session: only open a browser when setup is still to do")
+    y.add_argument("--no-open", action="store_true", help="never open a browser")
+    y.add_argument("--attach", nargs="?", const=DEFAULT_ADMIN, metavar="URL",
+                   help=f"only show an icon, for the llmanifold already running at this admin address ({DEFAULT_ADMIN})")
+    y.set_defaults(func=cmd_tray)
     c = sub.add_parser("check", help="validate a config file")
-    c.add_argument("-c", "--config", default=os.environ.get("LLMANIFOLD_CONFIG", "config.yaml"))
+    c.add_argument("-c", "--config")
     c.set_defaults(func=cmd_check)
     t = sub.add_parser("ctl", help="talk to a running instance's admin API")
     t.add_argument("action", choices=["status", "endpoints", "models", "queue", "requests", "drain", "undrain",

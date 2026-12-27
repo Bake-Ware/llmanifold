@@ -41,13 +41,18 @@ CREATE TABLE IF NOT EXISTS requests (
   status INTEGER, ok INTEGER, attempts TEXT, fallback INTEGER, metered INTEGER,
   tokens_in INTEGER, tokens_out INTEGER,
   queued_ms INTEGER, ttft_ms INTEGER, duration_ms INTEGER, tps REAL,
-  error TEXT
+  error TEXT, kind TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
 CREATE TABLE IF NOT EXISTS paused (
   endpoint TEXT PRIMARY KEY,
   since REAL NOT NULL,
   paused_by TEXT
+);
+CREATE TABLE IF NOT EXISTS usage (
+  account TEXT PRIMARY KEY,
+  quota TEXT NOT NULL,
+  at REAL NOT NULL
 );
 """
 
@@ -67,6 +72,8 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        if "kind" not in {r["name"] for r in self._db.execute("PRAGMA table_info(requests)")}:
+            self._db.execute("ALTER TABLE requests ADD COLUMN kind TEXT")   # databases from before speech routes
         self._db.commit()
         self._auth_cache: dict[str, str] = {}
         self._token_cache: dict[str, dict | None] = {}
@@ -126,6 +133,21 @@ class Store:
         else:
             self._x("DELETE FROM paused WHERE endpoint=?", (endpoint,))
 
+    # ---- a plan's allowance as last reported, per account (shown again after a restart)
+    def usage(self) -> dict[str, tuple[list, float]]:
+        out = {}
+        for r in self._q("SELECT account, quota, at FROM usage"):
+            try:
+                out[r["account"]] = (json.loads(r["quota"]), r["at"])
+            except ValueError:
+                continue
+        return out
+
+    def set_usage(self, account: str, quota: list, at: float) -> None:
+        self._x("INSERT INTO usage(account, quota, at) VALUES(?,?,?) "
+                "ON CONFLICT(account) DO UPDATE SET quota=excluded.quota, at=excluded.at",
+                (account, json.dumps(quota), at))
+
     # ---- tokens
     def create_token(self, label: str, models: list[str], background: bool, by: str | None) -> dict:
         token = TOKEN_PREFIX + secrets.token_urlsafe(24)
@@ -172,7 +194,7 @@ class Store:
     def record(self, row: dict) -> None:
         cols = ("id", "ts", "model", "endpoint", "client", "priority", "dialect_in", "dialect_out", "stream",
                 "status", "ok", "attempts", "fallback", "metered", "tokens_in", "tokens_out", "queued_ms",
-                "ttft_ms", "duration_ms", "tps", "error")
+                "ttft_ms", "duration_ms", "tps", "error", "kind")
         vals = [row.get(c) for c in cols]
         vals[cols.index("attempts")] = json.dumps(row.get("attempts") or [])
         self._x(f"INSERT OR REPLACE INTO requests({','.join(cols)}) VALUES({','.join('?' * len(cols))})", vals)

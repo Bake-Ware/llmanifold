@@ -55,26 +55,26 @@ def conversation_key(body: dict, dialect: str) -> str | None:
     return hashlib.sha1(json.dumps(head, sort_keys=True, default=str).encode()).hexdigest()
 
 
-IMAGE_TYPES = ("image", "image_url", "input_image")
-IMAGE_TOKENS = 1600     # what one picture costs a model, whatever its base64 runs to
+MEDIA_TYPES = ("image", "image_url", "input_image", "input_audio")
+IMAGE_TOKENS = 1600     # what one picture (or about a minute of speech) costs a model, whatever its base64 runs to
 
 
-def _without_images(x):
-    """(x with its picture blocks taken out, how many there were): base64 is not text to a model."""
+def _without_media(x):
+    """(x with its picture and speech blocks taken out, how many there were): base64 is not text to a model."""
     if isinstance(x, list):
         out, n = [], 0
         for item in x:
-            kept, k = _without_images(item)
+            kept, k = _without_media(item)
             n += k
             if kept is not None:
                 out.append(kept)
         return out, n
     if isinstance(x, dict):
-        if x.get("type") in IMAGE_TYPES:
+        if x.get("type") in MEDIA_TYPES:
             return None, 1
         out, n = {}, 0
         for key, value in x.items():
-            out[key], k = _without_images(value)
+            out[key], k = _without_media(value)
             n += k
         return out, n
     return x, 0
@@ -87,9 +87,9 @@ def prompt_estimate(ctx) -> int:
 
 
 def estimate_tokens(body: dict) -> int:
-    parts, images = _without_images([body.get("system"), body.get("messages"), body.get("tools")])
+    parts, media = _without_media([body.get("system"), body.get("messages"), body.get("tools")])
     size = len(json.dumps(parts, default=str))
-    return int(size / 3.5) + images * IMAGE_TOKENS
+    return int(size / 3.5) + media * IMAGE_TOKENS
 
 
 def classify(status: int, text: str) -> str:

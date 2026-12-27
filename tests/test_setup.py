@@ -268,6 +268,83 @@ def test_starting_with_the_session(tmp_path, monkeypatch):
     assert not host.autostart_enabled()
 
 
+def test_desktop_entry_quoting():
+    q = host._desktop_exec
+    assert q(["/opt/x/llmanifoldw", "--startup", "-c", "/home/me/config.yaml"]) \
+        == "/opt/x/llmanifoldw --startup -c /home/me/config.yaml"
+    assert q(["/home/my user/w", "100%"]) == '"/home/my user/w" 100%%'
+    assert q(['a"b', "it's"]) == '"a\\\\"b" "it\'s"'        # escaped once for Exec, once for the file
+
+
+def test_the_icon_of_a_service_starts_with_the_session_not_the_service(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        assert host.tray_command("c.yaml", True, "http://127.0.0.1:1240")[-3:] \
+            == ["--startup", "--attach", "http://127.0.0.1:1240"]
+        return
+    monkeypatch.setattr(host, "MAC", False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    host.set_autostart(True, "config.yaml", attach="http://127.0.0.1:1240")
+    entry = (tmp_path / "autostart" / "llmanifold.desktop").read_text()
+    assert "--startup --attach http://127.0.0.1:1240\n" in entry and " -c " not in entry
+
+
+def test_only_systemds_own_process_counts_as_a_service(monkeypatch):
+    monkeypatch.setenv("SYSTEMD_EXEC_PID", str(os.getpid()))
+    assert host.run_by_systemd()
+    monkeypatch.setenv("SYSTEMD_EXEC_PID", "1")          # inherited by a program a service started
+    assert not host.run_by_systemd()
+
+
+def test_no_desktop_is_said_and_starts_nothing(tmp_path, monkeypatch):
+    said = []
+    monkeypatch.setattr(tray, "_tell", said.append)
+    monkeypatch.setitem(sys.modules, "pystray", None)    # importing it fails, as it does on a server
+    assert tray.run(str(tmp_path / "config.yaml")) == 1
+    assert "no desktop" in said[0] and not list(tmp_path.iterdir())
+
+
+class FakeTray:
+    """pystray, as far as the menu goes."""
+    SEPARATOR = "-"
+
+    class Menu(list):
+        SEPARATOR = "-"
+
+        def __init__(self, *items):
+            super().__init__(items)
+
+    class MenuItem:
+        def __init__(self, text, action, **kw):
+            self.text, self.action = text, action
+
+
+def test_an_attached_icon_leaves_the_server_alone(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "pystray", FakeTray)
+    monkeypatch.setattr(host, "autostart_supported", lambda: True)
+    said = []
+    monkeypatch.setattr(host, "set_autostart", lambda *a: said.append(a))
+    monkeypatch.setattr(host, "autostart_enabled", lambda: False)
+    t = tray.Tray(None, None, tmp_path / "x.log", attach="http://127.0.0.1:1240/")
+    texts = [getattr(i, "text", i) for i in t.menu()]
+    assert "Close this icon" in texts and "Show this icon when I sign in" in texts
+    assert not {"Quit", "Restart llmanifold", "Open config folder", "Open log"} & set(texts)
+    t.toggle_autostart()
+    assert said == [(True, None, "http://127.0.0.1:1240/")] and t.server is None
+
+
+def test_one_attached_icon_at_a_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "data_dir", lambda: tmp_path)
+    first = tray._only_icon("http://127.0.0.1:1240")
+    assert first and tray._only_icon("http://127.0.0.1:1240") is None
+    other = tray._only_icon("http://box:1240")
+    assert other
+    other.close()
+    first.close()
+    again = tray._only_icon("http://127.0.0.1:1240")
+    assert again
+    again.close()
+
+
 async def test_system_page_and_opening_the_api(stack, clis):
     s = await stack({"e": {"kind": "raw", "dialect": "claude-code"}}, {"cli": {"pool": ["e"]}},
                     listen={"api": "127.0.0.1:1234", "admin": "127.0.0.1:1240"})

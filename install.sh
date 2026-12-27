@@ -12,6 +12,8 @@
 # Options (also settable as environment variables):
 #   --ref <ref>       branch, tag or commit to install   (LLMANIFOLD_REF, default main)
 #   --source <path>   install from a local checkout instead of GitHub (LLMANIFOLD_SOURCE)
+#   --tray            also install the tray icon and show it at each sign-in  (LLMANIFOLD_TRAY=1)
+#                     (for a desktop, not as root; the service runs as usual without it)
 #   --no-service      skip the systemd unit               (LLMANIFOLD_NO_SERVICE=1)
 #   --no-start        write the unit but don't start it   (LLMANIFOLD_NO_START=1)
 #   --uninstall       remove the venv and unit; config and data are kept
@@ -20,6 +22,7 @@ set -eu
 REPO="https://github.com/Bake-Ware/llmanifold"
 REF="${LLMANIFOLD_REF:-main}"
 SOURCE="${LLMANIFOLD_SOURCE:-}"
+TRAY="${LLMANIFOLD_TRAY:-}"
 NO_SERVICE="${LLMANIFOLD_NO_SERVICE:-}"
 NO_START="${LLMANIFOLD_NO_START:-}"
 UNINSTALL=""
@@ -31,13 +34,18 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --ref) [ $# -ge 2 ] || die "--ref needs a value"; REF="$2"; shift 2 ;;
     --source) [ $# -ge 2 ] || die "--source needs a path"; SOURCE="$2"; shift 2 ;;
+    --tray) TRAY=1; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
     --no-start) NO_START=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1" ;;
   esac
 done
+
+if [ -n "$TRAY" ] && [ "$(id -u)" = 0 ]; then
+  die "--tray belongs to the person at the desk: run it as yourself, not as root"
+fi
 
 if [ "$(id -u)" = 0 ]; then
   MODE=system
@@ -56,6 +64,7 @@ else
   UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/llmanifold.service"
   SYSTEMCTL="systemctl --user"
 fi
+ICON_ENTRY="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/llmanifold.desktop"
 VENV="$PREFIX/venv"
 CONFIG="$CONF_DIR/config.yaml"
 
@@ -68,6 +77,7 @@ if [ -n "$UNINSTALL" ]; then
     if have_systemd; then $SYSTEMCTL daemon-reload || true; fi
   fi
   [ -L "$BIN_DIR/llmanifold" ] && rm -f "$BIN_DIR/llmanifold"
+  if [ "$MODE" = user ] && grep -qsF "$VENV/" "$ICON_ENTRY"; then rm -f "$ICON_ENTRY"; fi
   rm -rf "$VENV"
   say "llmanifold removed. Kept: $CONF_DIR and $DATA_DIR"
   exit 0
@@ -86,10 +96,10 @@ done
 # ---- package
 if [ -n "$SOURCE" ]; then
   [ -f "$SOURCE/pyproject.toml" ] || die "$SOURCE is not a llmanifold checkout"
-  SPEC="$SOURCE"
+  SPEC="$SOURCE${TRAY:+[tray]}"
 else
   command -v git >/dev/null 2>&1 || die "git is required to install from GitHub"
-  SPEC="git+$REPO@$REF"
+  SPEC="llmanifold${TRAY:+[tray]} @ git+$REPO@$REF"
 fi
 
 UPGRADE=""
@@ -101,6 +111,18 @@ mkdir -p "$PREFIX" "$CONF_DIR" "$DATA_DIR"
   die "could not create a venv (on Debian/Ubuntu: apt install python3-venv)"
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q --upgrade "$SPEC"
+TRAY_MENU=1
+if [ -n "$TRAY" ]; then
+  # the icon's menu is drawn by GTK, whose Python side comes from the system, not from pip
+  gtk() { "$1" -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' >/dev/null 2>&1; }
+  if ! gtk "$VENV/bin/python"; then
+    sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' "$VENV/pyvenv.cfg"
+    if ! gtk "$VENV/bin/python"; then
+      sed -i 's/^include-system-site-packages = .*/include-system-site-packages = false/' "$VENV/pyvenv.cfg"
+      TRAY_MENU=""
+    fi
+  fi
+fi
 VERSION="$("$VENV/bin/llmanifold" --version)"
 
 mkdir -p "$BIN_DIR"
@@ -181,6 +203,18 @@ elif [ -z "$NO_SERVICE" ]; then
   say "systemd not available: skipping the service"
 fi
 
+# ---- the icon, for whoever runs the service
+if [ -n "$TRAY" ]; then
+  ADMIN_URL="$("$VENV/bin/python" -c 'import sys
+from llmanifold import config, host
+url = host.local_url(config.load(sys.argv[1]).admin_listen, "")
+host.set_autostart(True, attach=url)
+print(url)' "$CONFIG")"
+  if [ -z "$NO_START" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    nohup "$VENV/bin/llmanifoldw" --attach "$ADMIN_URL" --no-open >/dev/null 2>&1 &
+  fi
+fi
+
 say ""
 say "$VERSION installed."
 say "  config     $CONFIG"
@@ -194,6 +228,12 @@ elif [ -n "${RESTART_HINT:-}" ]; then
   say "  $SYSTEMCTL restart llmanifold"
 else
   say "Start it with: llmanifold serve -c $CONFIG"
+fi
+if [ -n "$TRAY" ]; then
+  say "Tray icon: shown at each sign-in (switch it off in its menu or on the Setup page)."
+  [ -n "$TRAY_MENU" ] || say "  Its menu needs PyGObject and GTK 3 (Debian/Ubuntu: python3-gi gir1.2-ayatanaappindicator3-0.1;
+  Arch: python-gobject libayatana-appindicator; Fedora: python3-gobject libayatana-appindicator-gtk3).
+  Without them a click on the icon opens the dashboard. Install them, then run this again."
 fi
 if [ "$MODE" = user ] && [ -n "$STARTED" ]; then
   say "To keep it running after you log out: sudo loginctl enable-linger $(id -un)"

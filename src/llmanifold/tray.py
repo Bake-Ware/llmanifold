@@ -1,12 +1,18 @@
 """The tray app: llmanifold with an icon by the clock instead of a console window.
 
     llmanifold tray [-c config.yaml]        (or the windowless `llmanifoldw`)
+    llmanifold tray --attach [URL]          (only the icon, for a llmanifold that is already running)
 
 It runs the same server as `llmanifold serve`, in this process, and adds an icon whose
 menu opens the dashboard, shows what is left of each plan's allowance (as last
 reported: a CLI says so with each reply), pauses and resumes models, switches starting
 with the session on and off, and restarts or quits. The first start, with nothing
 configured yet, opens the Setup page. Needs the `tray` extra (pystray and Pillow).
+
+Where something else runs the server (a systemd service, most often on Linux), the icon
+is attached to it: the same menu without what belongs to whoever runs it, and closing the
+icon leaves the server alone. On Linux the menu needs PyGObject with GTK or AppIndicator;
+without them the icon still shows the state, and a click opens the dashboard.
 """
 from __future__ import annotations
 
@@ -220,9 +226,12 @@ def _logging(cfg: Config) -> Path:
 # ---------------------------------------------------------------- the icon
 
 class Tray:
-    def __init__(self, config_path: str, cfg: Config, log_path: Path) -> None:
-        self.config_path, self.cfg, self.log_path = config_path, cfg, log_path
-        self.admin = host.local_url(cfg.admin_listen, "")
+    """The icon and its menu. With `attach` (an admin address) the server there is somebody else's
+    to run, and `cfg` is None."""
+
+    def __init__(self, config_path: str | None, cfg: Config | None, log_path: Path, attach: str | None = None) -> None:
+        self.config_path, self.cfg, self.log_path, self.attached = config_path, cfg, log_path, attach
+        self.admin = attach.rstrip("/") if attach else host.local_url(cfg.admin_listen, "")
         self.server: Server | None = None
         self.status: dict | None = None
         self.icon = None
@@ -263,7 +272,7 @@ class Tray:
 
     def toggle_autostart(self) -> None:
         try:
-            host.set_autostart(not host.autostart_enabled(), self.config_path)
+            host.set_autostart(not host.autostart_enabled(), self.config_path, self.attached)
         except OSError as e:
             _tell(f"Couldn't change starting with the session: {e}")
         if self.icon:
@@ -297,8 +306,11 @@ class Tray:
                 for e in eps])))
         items.append(Menu.SEPARATOR)
         if host.autostart_supported():
-            items.append(Item("Start when I sign in", lambda: self.toggle_autostart(),
+            items.append(Item("Show this icon when I sign in" if self.attached else "Start when I sign in",
+                              lambda: self.toggle_autostart(),
                               checked=lambda item: host.autostart_enabled()))
+        if self.attached:
+            return [*items, Item("Close this icon", lambda: self.quit())]
         items += [Item("Open config folder", lambda: host.open_path(Path(self.config_path).resolve().parent)),
                   Item("Open log", lambda: host.open_path(self.log_path)),
                   Item("Restart llmanifold", lambda: threading.Thread(target=self.restart, daemon=True).start()),
@@ -330,7 +342,7 @@ class Tray:
     def run(self, open_browser: bool, startup: bool) -> int:
         import pystray
         from . import icon as art
-        if not self.start_server():
+        if not self.attached and not self.start_server():
             return 1
         self.status = _call(self.admin, "/api/status", timeout=4)
         needs_setup = bool(self.status and self.status.get("setup_needed"))
@@ -354,10 +366,60 @@ class Tray:
         return 0
 
 
-def run(config: str | None, startup: bool = False, open_browser: bool = True) -> int:
+def _no_desktop() -> str | None:
+    """Why an icon can't be shown here (pystray looks for a desktop as it is imported), or None."""
+    try:
+        import pystray  # noqa: F401
+    except Exception as e:      # noqa: BLE001 - each backend fails in its own way
+        return str(e) or type(e).__name__
+    return None
+
+
+def _only_icon(admin: str):
+    """A lock held while an attached icon is up, so that asking twice does not show two. None when
+    there is one already."""
+    name = "".join(c if c.isalnum() else "-" for c in admin.split("://", 1)[-1])
+    path = host.data_dir() / f"tray-{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        if host.WINDOWS:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def _attach(admin: str, open_browser: bool, startup: bool) -> int:
+    """Show an icon for the llmanifold at `admin`, running or not yet: it catches up when that starts."""
+    lock = _only_icon(admin)
+    if lock is None:
+        log.info("there is an icon for %s already", admin)
+        if open_browser and not startup:
+            webbrowser.open(admin + "/")
+        return 0
+    with lock:
+        return Tray(None, None, Path(lock.name), attach=admin).run(open_browser, startup)
+
+
+def run(config: str | None, startup: bool = False, open_browser: bool = True, attach: str | None = None) -> int:
     for name in ("stdout", "stderr"):           # a windowless Python has neither: give logging and
         if getattr(sys, name) is None:          # argparse somewhere harmless to write
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+    why = _no_desktop()
+    if why:
+        _tell(f"There is no desktop here to show a tray icon on ({why}).\n"
+              "On a server, run: llmanifold serve")
+        return 1
+    if attach:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        return _attach(attach.rstrip("/"), open_browser, startup)
     path = host.resolve_config(config, create=True)
     try:
         cfg = load(path)
@@ -368,8 +430,11 @@ def run(config: str | None, startup: bool = False, open_browser: bool = True) ->
     admin = host.local_url(cfg.admin_listen, "")
     already = _call(admin, "/api/status", timeout=2)
     if already and "endpoints" in already:
-        # one is running already (its icon is by the clock): just bring up its dashboard
         log.info("llmanifold is already running at %s", admin)
+        how = _call(admin, "/api/system", timeout=5) or {}
+        if (how.get("tray") or {}).get("running") is False:      # run by a service or in a terminal: no icon yet
+            return _attach(admin, open_browser, startup)
+        # its icon is by the clock: just bring up its dashboard
         if open_browser and not startup:
             webbrowser.open(admin + ("/#setup" if already.get("setup_needed") else "/"))
         return 0
@@ -385,11 +450,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--startup", action="store_true",
                    help="started with the session: only open a browser when setup is still to do")
     p.add_argument("--no-open", action="store_true", help="never open a browser")
+    p.add_argument("--attach", nargs="?", const=host.DEFAULT_ADMIN, metavar="URL",
+                   help="only show an icon, for the llmanifold already running at this admin address "
+                        f"(default {host.DEFAULT_ADMIN})")
     args = p.parse_args(argv)
     if not host.tray_available():
         _tell("The tray app needs two more packages:\n\npip install \"llmanifold[tray]\"")
         return 1
-    return run(args.config, startup=args.startup, open_browser=not args.no_open)
+    return run(args.config, startup=args.startup, open_browser=not args.no_open, attach=args.attach)
 
 
 if __name__ == "__main__":

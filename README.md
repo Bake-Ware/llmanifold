@@ -111,6 +111,20 @@ and data are kept. `-Ref <commit>` pins a version, `-Autostart` also starts it
 each time you sign in, `-NoStart` and `-NoShortcuts` do less, `-Uninstall` removes
 it. (Parameters when run from a file; `$env:LLMANIFOLD_REF` and friends when piped.)
 
+**Linux desktop:** the [installer](#1-install) with `--tray`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Bake-Ware/llmanifold/main/install.sh | sh -s -- --tray
+```
+
+llmanifold itself runs as a systemd user service, as it does without `--tray`; what
+is added is the icon, shown each time you sign in and attached to that service.
+Its menu needs PyGObject and GTK 3 from your distribution (the installer says which
+packages if they are missing); without them the icon still shows the state and a
+click opens the dashboard. GNOME shows tray icons only with its AppIndicator
+extension. A server needs none of this: leave `--tray` out and nothing graphical
+is installed or loaded.
+
 **Anywhere:** `pip install 'llmanifold[tray] @ git+https://github.com/Bake-Ware/llmanifold'`,
 then `llmanifold tray`. Without the tray extra, `llmanifold serve --open` does the
 same in a terminal.
@@ -136,6 +150,10 @@ nothing outside this computer can reach the API or the dashboard.
   models, and restarts or quits. The icon turns amber-heavy while requests run
   and red-flecked when a model isn't answering. Windows puts new icons under the
   `^` arrow; drag it out to keep it in view.
+  Where llmanifold already runs without an icon (a service, or `llmanifold serve`),
+  `llmanifold tray` shows one for it, and closing that icon leaves the server
+  running. `llmanifold tray --attach http://box:1240` does the same for a
+  llmanifold on another machine that lets this one [in](#admin-access).
 - **Start when I sign in.** A switch on the Setup page and in the tray menu. On
   Windows it is an entry in your own *Startup apps* (the user's `Run` key), on
   Linux desktops an XDG autostart file. Started this way it stays out of the way:
@@ -463,6 +481,7 @@ desktop apps and browser extensions are not affected.
 ```sh
 llmanifold serve [-c config.yaml] [--open]   # --open: show the dashboard in a browser once it is up
 llmanifold tray  [-c config.yaml]            # the same with a tray icon and no console (the tray extra)
+llmanifold tray  --attach [URL]              # only the icon, for a llmanifold that is already running
 llmanifold check [-c config.yaml]
 llmanifold ctl status | endpoints | models | queue | requests [N]
 llmanifold ctl drain gpu1      # stop new requests to an endpoint; in-flight ones finish

@@ -741,7 +741,7 @@ def _system(core: Core) -> dict:
             "api_local": host.is_local(cfg.api_listen), "admin_local": host.is_local(cfg.admin_listen),
             "api_url": host.local_url(cfg.api_listen, "/v1"),
             "open_flows": [m.name for m in cfg.models.values() if core.effective_auth(m) == "open"],
-            "tray": {"available": host.tray_available(), "running": core.tray},
+            "tray": {"available": host.tray_available(), "running": core.tray}, "service": host.run_by_systemd(),
             "autostart": {"supported": can_start, "enabled": can_start and host.autostart_enabled()}}
 
 
@@ -756,7 +756,9 @@ async def a_autostart(request: web.Request) -> web.Response:
         return web.json_response({"error": "starting with the session needs the tray app: "
                                            "pip install 'llmanifold[tray]'"}, status=400)
     try:
-        await asyncio.to_thread(host.set_autostart, on, core.cfg.path)
+        # a service starts by itself: what starts with the session is then only its icon
+        attach = host.local_url(core.cfg.admin_listen, "") if host.run_by_systemd() else None
+        await asyncio.to_thread(host.set_autostart, on, core.cfg.path, attach)
     except OSError as e:
         return web.json_response({"error": f"couldn't change it: {e}"}, status=500)
     log.info("start with the session %s by %s", "on" if on else "off", request["who"]["ip"])

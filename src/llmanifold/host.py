@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import shlex
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +16,7 @@ from pathlib import Path
 APP = "llmanifold"
 WINDOWS = sys.platform == "win32"
 MAC = sys.platform == "darwin"
+DEFAULT_ADMIN = os.environ.get("LLMANIFOLD_ADMIN", "http://127.0.0.1:1240")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 STARTER = """\
@@ -93,8 +94,14 @@ def tray_available() -> bool:
     return all(importlib.util.find_spec(m) is not None for m in ("pystray", "PIL"))
 
 
-def tray_command(config: str | None = None, startup: bool = False) -> list[str]:
-    """The command that starts the tray app with no console window."""
+def run_by_systemd() -> bool:
+    """Whether this process is a systemd service itself (not merely started from a session of one)."""
+    return os.environ.get("SYSTEMD_EXEC_PID") == str(os.getpid())
+
+
+def tray_command(config: str | None = None, startup: bool = False, attach: str | None = None) -> list[str]:
+    """The command that starts the tray app with no console window. `attach`: the admin address of
+    a llmanifold that something else runs, to be shown an icon for."""
     here = Path(sys.executable).parent
     gui = here / ("llmanifoldw.exe" if WINDOWS else "llmanifoldw")
     if gui.is_file():
@@ -104,9 +111,22 @@ def tray_command(config: str | None = None, startup: bool = False) -> list[str]:
         cmd = [str(pyw) if WINDOWS and pyw.is_file() else sys.executable, "-m", "llmanifold.tray"]
     if startup:
         cmd.append("--startup")
-    if config:
+    if attach:
+        cmd += ["--attach", attach]
+    elif config:
         cmd += ["-c", str(Path(config).resolve())]
     return cmd
+
+
+def _desktop_exec(cmd: list[str]) -> str:
+    """A command as the Exec line of a desktop entry, which has quoting rules of its own."""
+    def arg(a: str) -> str:
+        a = a.replace("%", "%%")
+        if a and not re.search(r"""[\s"'\\><~|&;$*?#()`]""", a):
+            return a
+        # quoted for the command line first, then once more for the file, where a backslash is special too
+        return '"' + re.sub(r'(["`$\\])', r"\\\1", a).replace("\\", "\\\\") + '"'
+    return " ".join(arg(a) for a in cmd)
 
 
 def _desktop_file() -> Path:
@@ -130,10 +150,10 @@ def autostart_enabled() -> bool:
     return not MAC and _desktop_file().is_file()
 
 
-def set_autostart(on: bool, config: str | None = None) -> None:
+def set_autostart(on: bool, config: str | None = None, attach: str | None = None) -> None:
     """Start the tray app when this user signs in (Windows: the user's Run key, the list Task
-    Manager shows under Startup apps; Linux desktops: an XDG autostart entry). No admin rights."""
-    cmd = tray_command(config, startup=True)
+    Manager shows under Startup apps; Linux desktops: an XDG autostart entry). No admin rights. `attach`: only the icon, for a llmanifold that a service runs."""
+    cmd = tray_command(config, startup=True, attach=attach)
     if WINDOWS:
         import winreg
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -154,7 +174,7 @@ def set_autostart(on: bool, config: str | None = None) -> None:
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text("[Desktop Entry]\nType=Application\nName=llmanifold\n"
                  "Comment=One front door for many LLM endpoints\n"
-                 f"Exec={shlex.join(cmd)}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", encoding="utf-8")
+                 f"Exec={_desktop_exec(cmd)}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n", encoding="utf-8")
 
 
 def open_path(path: str | os.PathLike) -> None:

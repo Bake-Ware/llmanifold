@@ -15,7 +15,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import shutil
 import sys
 import urllib.error
@@ -24,7 +23,7 @@ import urllib.request
 from . import __version__, host
 from .config import ConfigError, load
 
-DEFAULT_ADMIN = os.environ.get("LLMANIFOLD_ADMIN", "http://127.0.0.1:1240")
+DEFAULT_ADMIN = host.DEFAULT_ADMIN
 
 
 def _admin(url: str, path: str, method: str = "GET", body: dict | None = None):
@@ -163,7 +162,7 @@ def cmd_tray(args) -> int:
         print("the tray app needs two more packages: pip install 'llmanifold[tray]'", file=sys.stderr)
         return 1
     from .tray import run
-    return run(args.config, startup=args.startup, open_browser=not args.no_open)
+    return run(args.config, startup=args.startup, open_browser=not args.no_open, attach=args.attach)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
     y.add_argument("--startup", action="store_true",
                    help="started with the session: only open a browser when setup is still to do")
     y.add_argument("--no-open", action="store_true", help="never open a browser")
+    y.add_argument("--attach", nargs="?", const=DEFAULT_ADMIN, metavar="URL",
+                   help=f"only show an icon, for the llmanifold already running at this admin address ({DEFAULT_ADMIN})")
     y.set_defaults(func=cmd_tray)
     c = sub.add_parser("check", help="validate a config file")
     c.add_argument("-c", "--config")

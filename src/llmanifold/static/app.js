@@ -1787,13 +1787,14 @@
   }
   function drawSystem() {
     const s = sysData, a = s.autostart, row = (title, text, button) => `<div class="sys-row"><div><b>${title}</b><p class="muted">${text}</p></div>${button || ''}</div>`;
-    const startText = a.supported ? 'Runs llmanifold with its tray icon each time you sign in to this computer.'
+    const startText = a.supported && s.service ? 'llmanifold runs here as a service, which starts by itself. This shows its tray icon each time you sign in.'
+      : a.supported ? 'Runs llmanifold with its tray icon each time you sign in to this computer.'
       : s.platform === 'darwin' ? 'Not available on macOS yet. Start it yourself with <code>llmanifold tray</code>.'
         : 'Needs the tray app: <code>pip install "llmanifold[tray]"</code>, then start it with <code>llmanifold tray</code>.';
     $('#setup-system').innerHTML = [
       row('Start when I sign in', startText, a.supported ? `<button class="${a.enabled ? 'secondary' : ''}" data-autostart="${a.enabled ? 0 : 1}">${a.enabled ? 'Turn off' : 'Turn on'}</button>` : ''),
       row('Tray icon', s.tray.running ? 'Running: the icon by the clock shows what is left of each plan and can pause models, restart or quit.'
-        : s.tray.available ? 'Not in use: this llmanifold was started without it. <code>llmanifold tray</code> starts it with an icon and no console window.'
+        : s.tray.available ? 'Not part of this llmanifold, which was started without it. <code>llmanifold tray</code> shows an icon for it.'
           : 'Not installed: <code>pip install "llmanifold[tray]"</code> adds an icon by the clock and starting with the session.'),
       row('Who can reach the API', (s.api_local ? 'Only programs on this computer.' : 'Any device that can reach this computer on the network.')
         + ` Clients here use <code>${esc(s.api_url)}</code>.` + (!s.api_local && s.open_flows.length ? ` <span class="bad">Open to anyone who can reach it: ${esc(s.open_flows.join(', '))}.</span>` : ''),

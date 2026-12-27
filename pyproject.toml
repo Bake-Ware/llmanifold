@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,15 +7,22 @@ name = "llmanifold"
 version = "0.7.0"
 description = "One front door for many LLM endpoints: pools, fallbacks, OpenAI/Anthropic translation, and a dashboard."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["aiohttp>=3.9", "PyYAML>=6", "ruamel.yaml>=0.18"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-aiohttp>=1.0"]
+# the tray app (`llmanifold tray`, or the windowless `llmanifoldw`): an icon by the clock
+tray = ["pystray>=0.19", "Pillow>=10"]
 
 [project.scripts]
 llmanifold = "llmanifold.cli:main"
+
+# no console window; on Windows this is what starts with the session
+[project.gui-scripts]
+llmanifoldw = "llmanifold.tray:main"
 
 # Loaded by Rook workers that use the plugin API (rook beta, core API >= 1.1).
 [project.entry-points."rook.plugins"]

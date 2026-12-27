@@ -34,12 +34,13 @@ KEEP_BACKUPS = 20
 # fields the admin site may set, in the order they're written for a new entry
 ENDPOINT_FIELDS = ("url", "dialect", "login", "model", "max_concurrency", "context", "probe", "metered", "fallback",
                    "overflow_at", "first_token_timeout", "timeout", "connect_timeout", "reasoning_effort",
-                   "service_tier", "provider", "rate_limit")
+                   "service_tier", "provider", "rate_limit", "voices", "chain")
+CHAIN_FIELDS = ("chain", "max_concurrency", "fallback", "overflow_at", "rate_limit")     # all a chain can have
 PROVIDER_FIELDS = ("url", "dialect", "login", "max_concurrency", "probe", "metered", "timeout", "connect_timeout",
                    "json_schema")
 FLOW_FIELDS = ("aliases", "pool", "fallback", "fallback_on", "auth", "allow_metered_unauthenticated",
                "queue_timeout", "first_token_timeout", "background_max_lanes", "affinity", "context",
-               "input_modalities", "description")
+               "input_modalities", "description", "min_confidence")
 LIST_FIELDS = {"aliases", "pool", "fallback", "fallback_on", "input_modalities"}
 
 
@@ -121,7 +122,7 @@ def _apply_fields(target: CommentedMap, fields: dict, allowed: tuple[str, ...], 
         if f not in fields:
             continue
         v = _clean(fields[f], f, lists)
-        if v is None or v == "" or (f in lists and not v and f not in ("pool", "fallback")):
+        if v is None or v == "" or v == {} or (f in lists and not v and f not in ("pool", "fallback")):
             target.pop(f, None)
         elif f in lists:
             _put(target, f, _flow_seq(v))
@@ -180,7 +181,7 @@ class ConfigEditor:
         if not self.writable:
             raise EditError(f"the config file {self.path} isn't writable by llmanifold")
         y = self._yaml()
-        old = self.path.read_text()
+        old = self.path.read_text(encoding="utf-8")
         doc = y.load(old) or CommentedMap()
         fn(doc)
         buf = io.StringIO()
@@ -191,10 +192,10 @@ class ConfigEditor:
         except ConfigError as e:
             raise EditError(str(e)) from None
         backup = self.path.with_name(f"{self.path.name}.bak-{time.time() * 1000:.0f}")
-        backup.write_text(old)
+        backup.write_text(old, encoding="utf-8")
         shutil.copymode(self.path, backup)
         tmp = self.path.with_name(f".{self.path.name}.tmp")
-        tmp.write_text(new)
+        tmp.write_text(new, encoding="utf-8")
         shutil.copymode(self.path, tmp)
         os.replace(tmp, self.path)
         for stale in sorted(self.path.parent.glob(f"{self.path.name}.bak-*"))[:-KEEP_BACKUPS]:
@@ -221,7 +222,18 @@ class ConfigEditor:
         name = _check_name(name, "model")
         fields = dict(fields)
         via = str(fields.get("provider") or "").strip() or None
-        if via:
+        chain = fields.pop("chain", None) if "chain" in fields else None
+        as_chain = chain is not None          # the caller says which of the two this is; None: leave it as it is
+        if chain:
+            # steps that go to flows: no address, key or model name of its own
+            extra = sorted(k for k, v in fields.items() if k not in CHAIN_FIELDS and v not in (None, "", {}, False))
+            if extra or key:
+                raise EditError(f"a chain is only its steps: it can't also have {extra or ['key']}")
+            fields = {"chain": chain, **{k: v for k, v in fields.items() if k in CHAIN_FIELDS}}
+            via, clear_key = None, False
+        elif as_chain:
+            raise EditError("a chain needs at least one step")
+        elif via:
             # the connection comes from the provider: drop whatever the form sent for it
             for f in CONNECTION_FIELDS:
                 fields.pop(f, None)
@@ -243,6 +255,8 @@ class ConfigEditor:
             ep = eps.get(name) if not create else CommentedMap()
             if ep is None:
                 ep = CommentedMap()
+            if not create and as_chain and not ep.get("chain"):
+                raise EditError(f"{name} is a model, not a chain: add the chain under another name")
             _apply_fields(ep, fields, ENDPOINT_FIELDS)
             if via:
                 for f in CONNECTION_FIELDS:
@@ -377,6 +391,82 @@ class ConfigEditor:
                     del doc["default_model"]
 
         return await self.edit(fn)
+
+    # ---------------------------------------------------------------- where the API listens
+    async def set_listen(self, api: str, require_tokens: bool = False) -> Config:
+        """`require_tokens`: flows that don't say otherwise need a token, the ones added later included."""
+        def fn(doc: CommentedMap) -> None:
+            listen = doc.get("listen")
+            if not isinstance(listen, dict):
+                listen = CommentedMap()
+                doc.insert(0, "listen", listen)
+            listen["api"] = api
+            if require_tokens:
+                doc["default_auth"] = "token"
+
+        return await self.edit(fn)
+
+    # ---------------------------------------------------------------- setup (agent CLIs found on this host)
+    async def apply_setup(self, items: list[dict]) -> tuple[Config, dict]:
+        """Add agent CLIs and engines in one write. For a CLI: its provider (unless it is there
+        already), an endpoint per model and a flow per endpoint. For an engine (an item with a
+        url): an endpoint at that address per model, and a flow per endpoint. A model that is
+        already an endpoint is left as it is. Returns the new config and what was added."""
+        added: dict[str, list[str]] = {"providers": [], "endpoints": [], "flows": []}
+
+        def add_flow(flows: CommentedMap, name: str, aliases: list) -> None:
+            if name in flows:
+                return
+            used = set(flows) | {a for f in flows.values() for a in list((f or {}).get("aliases") or [])}
+            flow = CommentedMap()
+            _apply_fields(flow, {"aliases": [a for a in aliases if a not in used], "pool": [name]},
+                          FLOW_FIELDS, LIST_FIELDS)
+            _put(flows, name, flow)
+            added["flows"].append(name)
+
+        def fn(doc: CommentedMap) -> None:
+            for key in added:
+                added[key].clear()
+            for item in items:
+                if item.get("url"):
+                    eps, flows = _section(doc, "endpoints"), _section(doc, "models")
+                    for m in item["models"]:
+                        name = _check_name(m["name"], "model")
+                        if name not in eps:
+                            ep = CommentedMap()
+                            _apply_fields(ep, {"url": item["url"], "dialect": item["dialect"], "model": m.get("model"),
+                                               "max_concurrency": item["max_concurrency"], "probe": "models"},
+                                          ENDPOINT_FIELDS)
+                            _put(eps, name, ep)
+                            added["endpoints"].append(name)
+                        add_flow(flows, name, [])
+                    continue
+                if item["dialect"] not in HARNESS_DIALECTS:
+                    raise EditError(f"{item['dialect']!r} isn't an agent CLI")
+                pname = _check_name(item["provider"], "provider")
+                pvs = _providers_section(doc)
+                if pname not in pvs:
+                    pv = CommentedMap()
+                    _apply_fields(pv, {"dialect": item["dialect"], "max_concurrency": item["max_concurrency"],
+                                       "probe": "none", "metered": False}, PROVIDER_FIELDS)
+                    _put(pvs, pname, pv)
+                    added["providers"].append(pname)
+                elif (pvs[pname] or {}).get("dialect") != item["dialect"]:
+                    raise EditError(f"provider {pname!r} is not a {item['dialect']} provider")
+                eps, flows = _section(doc, "endpoints"), _section(doc, "models")
+                for m in item["models"]:
+                    name = _check_name(m["name"], "model")
+                    if name not in eps:
+                        ep = CommentedMap()
+                        _apply_fields(ep, {"model": m.get("model"), "max_concurrency": item["max_concurrency"],
+                                           "reasoning_effort": m.get("reasoning_effort"), "provider": pname},
+                                      ENDPOINT_FIELDS)
+                        _put(eps, name, ep)
+                        added["endpoints"].append(name)
+                    add_flow(flows, name, m.get("aliases") or [])
+
+        cfg = await self.edit(fn)
+        return cfg, added
 
     async def delete_flow(self, name: str) -> Config:
         def fn(doc: CommentedMap) -> None:

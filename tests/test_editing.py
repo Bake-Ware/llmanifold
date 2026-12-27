@@ -27,7 +27,8 @@ async def test_add_endpoint_with_key_then_route_to_it(stack):
     assert ep["url"] == url + "/v1" and ep["metered"] is True and "key" not in ep
     key_file = Path(ep["key_file"])
     assert key_file.read_text().strip() == "sk-secret"
-    assert oct(os.stat(key_file).st_mode & 0o777) == "0o600"
+    if os.name != "nt":              # Windows keeps the file to its owner by the folder's ACL, not a mode
+        assert oct(os.stat(key_file).st_mode & 0o777) == "0o600"
     assert "sk-secret" not in Path(s.core.cfg.path).read_text()
     assert Path(s.core.cfg.path).read_text().startswith("# test config")   # comments survive
 

@@ -48,8 +48,10 @@ class EndpointState:
     balance: list | None = None    # prepaid credit left, where the API reports it: [{"amount", "currency"}]
     live: deque = field(default_factory=deque)   # (when, tokens) streamed in the last LIVE_WINDOW seconds
     quota: list | None = None      # plan allowance used: [{"used_percent", "window_seconds", "reset_at"}]
+    quota_at: float | None = None  # when that figure was reported (a CLI reports it with each reply)
     flow_inflight: dict = field(default_factory=dict)  # flow -> requests in flight from it
     flow_of: dict = field(default_factory=dict)        # request id -> the flow it came through
+    no_odds: Endpoint | None = None   # the settings under which it was found to give no log-probabilities
     starts: deque = field(default_factory=deque)       # (when, flow) of requests started in the last RATE_WINDOW
 
     def started_recently(self, flow: str | None = None, now: float | None = None) -> int:
@@ -128,6 +130,8 @@ class EndpointState:
 
     def snapshot(self) -> dict:
         return {"name": self.name, "url": self.cfg.url, "dialect": self.cfg.dialect, "model": self.cfg.model,
+                "provider": self.cfg.provider, "steps": [s.text() for s in self.cfg.steps] or None,
+                "sequence": [s.view() for s in self.cfg.steps] or None,
                 "max_concurrency": self.cfg.max_concurrency, "capacity": self.capacity,
                 "cooling_s": max(0, round(self.cooldown_until - time.monotonic())) or None,
                 "inflight": self.inflight,
@@ -141,7 +145,7 @@ class EndpointState:
                 "per_minute": self.started_recently(),
                 "tps": round(self.tps_ema, 1) if self.tps_ema else None, "tps_now": self.tps_now(),
                 "ttft": round(self.ttft_ema, 2) if self.ttft_ema else None,
-                "balance": self.balance, "quota": self.quota,
+                "balance": self.balance, "quota": self.quota, "quota_at": self.quota_at,
                 "current": list(self.current.values())}
 
 

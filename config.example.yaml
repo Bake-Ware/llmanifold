@@ -1,6 +1,6 @@
 # llmanifold example config. Copy to config.yaml and edit.
 # The file is watched: endpoint, model and admin changes apply without a restart.
-# Listen addresses and data_dir are read once at start.
+# The API address applies live too; the admin address and data_dir are read once at start.
 
 listen:
   api: 0.0.0.0:1234          # OpenAI- and Anthropic-compatible API (what clients point at)
@@ -10,6 +10,7 @@ data_dir: ./data             # SQLite: tokens, per-model auth overrides, request
 history_days: 30
 keepalive_after: 15          # seconds of silence before sending keepalives (proxies time out idle streams)
 default_model: local-large   # for requests that name no model or an unknown one (omit to answer 404)
+# default_auth: token        # flows that set no `auth` need a token (default: open)
 
 # ---------------------------------------------------------------- providers
 # A provider is one account with a remote API: its URL and key, or a ChatGPT
@@ -88,6 +89,54 @@ endpoints:
     max_concurrency: 4
     metered: true
 
+  # A speech engine with OpenAI-style audio routes (transcription, speech,
+  # live sessions). Its lanes are shared between all three.
+  #speech-box:
+  #  url: http://127.0.0.1:8080
+  #  model: my-audio-model
+  #  max_concurrency: 2
+  #  voices: {alloy: female, "*": male}   # voice names clients ask for -> this engine's own
+
+  # A whisper.cpp server (speech to text). It has its own upload form and no
+  # model names; llmanifold speaks it and answers clients in OpenAI's shape.
+  #ears:
+  #  url: http://127.0.0.1:8081
+  #  dialect: whisper-cpp
+
+  # Decision engines answer typed questions with a probability for each option.
+  # They cannot chat. Two wire formats: `systemone` (the questions as a map,
+  # POST /v1/systemone, as TypeSafe's Jev takes them) and `decide` (the
+  # questions as a list, POST /decide; health is read from /healthz).
+  #judge-local:
+  #  url: http://127.0.0.1:8000
+  #  dialect: decide
+  #jev:
+  #  url: https://api.typesafe.ai
+  #  dialect: systemone
+  #  model: a-model-it-lists
+  #  key_env: TYPESAFE_API_KEY
+  #  metered: true
+
+  # A chain: steps in place of an address, each sent to a flow (a name under
+  # `models`), so that flow's pool, fallbacks and limits apply to the step.
+  # Put the chain in a flow and clients use it like any model.
+  #   transcribe: speech in the request becomes text (first step only)
+  #   decide:     a model picks one of `routes` by its label; the request goes there
+  #   chat:       answers (a later chat step is given the one before's reply)
+  #   speak:      the answer as speech, when the client asks for audio (last step only)
+  #talker:
+  #  chain:
+  #    - transcribe: listen
+  #    - chat: local-large
+  #      system: Answer in a sentence or two; it will be read aloud.
+  #    - speak: voice
+  #smart:
+  #  chain:
+  #    - decide: local-large            # best a small, fast model: it only answers with a label
+  #      routes:
+  #        chat: local-large            # the first route is used when the answer names none
+  #        hard: {to: sonnet, when: long reasoning or work that needs the strongest model}
+
 # ---------------------------------------------------------------- models
 # A model is what clients ask for. Requests go to the least-loaded endpoint in
 # `pool`; if the pool can't answer (see fallback_on) the `fallback` endpoints
@@ -112,6 +161,28 @@ models:
     pool: [claude]
     auth: token
 
+  # Speech is routed like chat: POST /v1/audio/transcriptions, /v1/audio/speech
+  # and the /v1/realtime WebSocket go to this flow when they name it.
+  #voice:
+  #  pool: [speech-box]
+  #  aliases: [whisper-1, tts-1]        # the names existing OpenAI clients ask for
+  #listen:
+  #  pool: [ears]
+
+  # Decisions: POST /v1/systemone or /decide. Any model can be in the flow.
+  # Questions answered with less confidence than min_confidence (0 to 1) are
+  # asked again of the fallbacks, in order.
+  #judge:
+  #  pool: [judge-local]
+  #  fallback: [claude]
+  #  min_confidence: 0.6
+
+  # Chains are reached through a flow like any endpoint.
+  #assistant:
+  #  pool: [talker]
+  #auto:
+  #  pool: [smart]
+
 # ---------------------------------------------------------------- webhooks
 # Called (POST, JSON) when a metered endpoint serves a request. The payload has
 # model, endpoint, client, token counts, the attempt trail and a `text` line.
@@ -125,3 +196,4 @@ admin:
   # Who may reach the admin listener. Anyone allowed here has full control:
   # editing models and flows, tokens, sign-ins. Keep it to addresses you trust.
   allow_from: ["127.0.0.0/8", "::1/128"]
+  # hosts: [llm.example.com]   # domain names the dashboard is opened by (IPs, localhost and dotless names always work)

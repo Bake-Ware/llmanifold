@@ -11,7 +11,7 @@ from llmanifold.config import ConfigError, parse
 
 FAKE = r'''#!PYTHON
 import json, os, sys
-name = os.path.basename(sys.argv[0])
+name = os.path.splitext(os.path.basename(sys.argv[0]))[0]
 args = sys.argv[1:]
 log = os.environ["FAKE_LOG"]
 mode = open(os.environ["FAKE_MODE"]).read().strip() if os.path.exists(os.environ["FAKE_MODE"]) else "ok"
@@ -24,13 +24,36 @@ if name == "codex" and args[:2] == ["login", "status"]:
 if name == "codex" and args[:2] == ["debug", "models"]:
     print(json.dumps({"models": [{"slug": "gpt-9", "visibility": "list"}, {"slug": "hidden", "visibility": "hide"}]})); sys.exit(0)
 if name == "opencode" and args[:1] == ["models"]:
-    print("kaiju/qwopus\nopencode/free"); sys.exit(0)
+    print("box/qwen\nopencode/free"); sys.exit(0)
+if name == "claude" and "--input-format" in args:        # its SDK's "what were you started with"
+    asked = json.loads(sys.stdin.readline())
+    if mode == "oldcli":
+        sys.exit(1)
+    models = [{"value": "default", "resolvedModel": "claude-opus-9-1", "displayName": "Default (recommended)"},
+              {"value": "opus", "resolvedModel": "claude-opus-9-1", "displayName": "Opus 9.1",
+               "supportedEffortLevels": ["low", "medium", "high"]},
+              {"value": "claude-opus-9", "resolvedModel": "claude-opus-9", "displayName": "Opus 9",
+               "supportedEffortLevels": ["low", "medium", "high"]},
+              {"value": "claude-fable-9-2", "resolvedModel": "claude-fable-9-2", "displayName": "Fable 9.2",
+               "supportedEffortLevels": ["low", "medium"]},
+              {"value": "haiku", "resolvedModel": "claude-haiku-9", "displayName": "Haiku 9"},
+              {"value": "claude-opus-8", "resolvedModel": "claude-opus-8", "displayName": "Opus 8", "overflow": True}]
+    print(json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": asked["request_id"], "response": {"models": models}}}))
+    sys.exit(0)
+if name == "claude" and args[:1] == ["--help"]:
+    print("Options:\n  --model <model>     Model for the session. Use an\n"
+          "                      alias (e.g. 'fable', 'opus', or 'sonnet') or a\n"
+          "                      model's full name.\n  -n, --name <name>   Set a 'display' name")
+    sys.exit(0)
 prompt = sys.stdin.read()
 cfg = None
 if name == "opencode":
     cfg = json.load(open(os.path.join(os.environ["XDG_CONFIG_HOME"], "opencode", "opencode.json")))
+said = args[args.index("--system-prompt-file") + 1] if "--system-prompt-file" in args else None
 with open(log, "a") as f:
     f.write(json.dumps({"name": name, "args": args, "prompt": prompt, "cwd": os.getcwd(), "cfg": cfg,
+                        "system": open(said, encoding="utf-8").read() if said else None,
                         "oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"),
                         "api_key": os.environ.get("ANTHROPIC_API_KEY")}) + "\n")
 def out(o):
@@ -68,17 +91,22 @@ def clis(tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name in ("claude", "codex", "opencode"):
+        if os.name == "nt":      # no shebangs there: a .cmd shim like npm's, which llmanifold sees through
+            (bindir / f"{name}.py").write_text(FAKE)
+            (bindir / f"{name}.cmd").write_text(f'@ECHO off\n"{sys.executable}" "%~dp0{name}.py" %*\n')
+            continue
         p = bindir / name
         p.write_text(FAKE.replace("PYTHON", sys.executable))
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
     home = tmp_path / "home"
     (home / ".config" / "opencode").mkdir(parents=True)
     (home / ".config" / "opencode" / "opencode.jsonc").write_text(
-        '{\n // my config\n "model": "kaiju/qwopus", "provider": {"kaiju": {"npm": "x"}},\n'
+        '{\n // my config\n "model": "box/qwen", "provider": {"box": {"npm": "x"}},\n'
         ' "mcp": {"rook": {"type": "remote", "headers": {"Authorization": "Bearer SECRET"}}},\n}')
     log, mode = tmp_path / "calls.jsonl", tmp_path / "mode"
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))      # no real npm folder to find a CLI in
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("FAKE_LOG", str(log))
     monkeypatch.setenv("FAKE_MODE", str(mode))
@@ -130,7 +158,7 @@ async def test_each_cli_answers_openai_and_anthropic_clients(stack, clis, dialec
     assert c["prompt"] == "hi there" and c["api_key"] is None
     args = c["args"]
     if dialect == "claude-code":
-        assert args[args.index("--system-prompt") + 1] == "Be brief."
+        assert c["system"] == "Be brief." and "Be brief." not in args       # not on the command line
         assert args[args.index("--tools") + 1] == "" and "--strict-mcp-config" in args
         assert args[args.index("--model") + 1] == "m1" and args[args.index("--effort") + 1] == "high"
         assert body["usage"]["prompt_tokens"] == 10
@@ -140,7 +168,7 @@ async def test_each_cli_answers_openai_and_anthropic_clients(stack, clis, dialec
         assert 'model_reasoning_effort="high"' in args
     else:
         cfg = c["cfg"]
-        assert cfg["mcp"] == {} and cfg["model"] == "kaiju/qwopus" and "SECRET" not in json.dumps(cfg)
+        assert cfg["mcp"] == {} and cfg["model"] == "box/qwen" and "SECRET" not in json.dumps(cfg)
         assert cfg["agent"]["llmanifold"]["prompt"] == "Be brief." and cfg["tools"] == {"*": False}
         assert args[args.index("--variant") + 1] == "high"
     assert not os.path.exists(c["cwd"])          # the run's private dir is gone

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>llmanifold</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="/static/style.css">
@@ -20,6 +21,8 @@
     <a href="#overview" data-view="overview" class="active">Overview</a>
     <a href="#requests" data-view="requests">Requests</a>
     <a href="#access" data-view="access">Models and tokens</a>
+    <a href="#test" data-view="test">Test</a>
+    <a href="#setup" data-view="setup">Setup</a>
     <a class="ext" href="https://github.com/Bake-Ware/llmanifold" target="_blank" rel="noopener">GitHub</a>
   </nav>
   <div class="side-foot"><span id="who">checking access</span><span id="ver"></span><button class="art-toggle" id="art-toggle" type="button" hidden>Pause artwork</button></div>
@@ -41,8 +44,13 @@
     <div class="tiles tiles-7" id="tiles"></div>
     <div class="section-head">
       <h2>Alias flows</h2>
-      <button class="edit-only" id="new-flow">New alias flow</button>
+      <span class="head-actions">
+        <button class="edit-only secondary" data-new-chain>New chain</button>
+        <button class="edit-only" id="new-flow">New alias flow</button>
+      </span>
     </div>
+    <p class="muted flow-help">Each box is a name a client can ask for as its model. The lines lead to what answers it:
+      a model, or a chain that sends the request through several models in order.</p>
     <div class="manifold" id="manifold"></div>
     <section class="panel">
       <h2>Waiting for a lane</h2>
@@ -97,10 +105,14 @@
     <section class="panel">
       <div class="panel-head">
         <h2>Models</h2>
-        <button class="edit-only" id="add-model">Add model</button>
+        <span class="head-actions">
+          <button class="edit-only secondary" data-new-chain>New chain</button>
+          <button class="edit-only" id="add-model">Add model</button>
+        </span>
       </div>
-      <p class="muted">Everything llmanifold can send a request to: engines on your machines and paid APIs.
-        Put models into alias flows on the Overview.</p>
+      <p class="muted">Everything llmanifold can send a request to: engines on your machines, paid APIs, and
+        <b>chains</b>, which answer in steps that each go to an alias flow (speech to text, a model that picks who
+        answers, the answer, text to speech). Put models and chains into alias flows on the Overview.</p>
       <div class="table-wrap"><table class="grid" id="endpoints">
         <thead><tr><th>Model</th><th>Asks for</th><th>Kind</th><th>State</th><th>Used by</th><th>Key</th><th></th></tr></thead>
         <tbody></tbody>
@@ -129,9 +141,147 @@
       </table></div>
     </section>
   </section>
+
+  <!-- ============================================================ test -->
+  <section class="view" id="view-test" hidden>
+    <section class="panel">
+      <h2>Send a test request</h2>
+      <p class="muted">A real request, sent from this page through llmanifold. It uses the model's plan or balance
+        like any other and is listed under Requests as <b>admin test</b>. No token is needed here.</p>
+      <div class="test-bar">
+        <label>Send to <select id="test-target"></select></label>
+        <span class="seg" role="group" aria-label="Kind of request" id="test-kinds">
+          <button type="button" data-kind="chat" aria-pressed="true">Chat</button>
+          <button type="button" data-kind="transcription" aria-pressed="false">Transcribe</button>
+          <button type="button" data-kind="speech" aria-pressed="false">Speak</button>
+          <button type="button" data-kind="realtime" aria-pressed="false">Live voice</button>
+          <button type="button" data-kind="decision" aria-pressed="false">Decide</button>
+        </span>
+      </div>
+
+      <div class="test-pane" data-pane="chat">
+        <textarea id="test-prompt" rows="3" aria-label="Message">Say hello in five words.</textarea>
+        <div class="setup-actions">
+          <button type="button" id="test-chat">Send</button>
+          <button type="button" class="secondary" id="test-chat-talk" data-idle="Say it instead">Say it instead</button>
+          <label><input type="checkbox" id="test-chat-spoken"> Ask for a spoken answer</label>
+        </div>
+        <p class="small muted">Speech in and out is for a chain that transcribes or speaks, or a model that takes
+          audio itself. A spoken answer arrives whole, not streamed.</p>
+      </div>
+
+      <div class="test-pane" data-pane="transcription" hidden>
+        <div class="setup-actions">
+          <input type="file" id="test-file" accept="audio/*,video/*" aria-label="Audio file">
+          <button type="button" class="secondary" id="test-record" data-idle="Record from the microphone">Record from the microphone</button>
+          <span class="small" id="test-clip"></span>
+        </div>
+        <div class="setup-actions"><button type="button" id="test-transcribe">Transcribe</button></div>
+      </div>
+
+      <div class="test-pane" data-pane="speech" hidden>
+        <textarea id="test-say" rows="3" aria-label="Text to speak">This sentence was routed by llmanifold.</textarea>
+        <div class="setup-actions">
+          <label>Voice <input id="test-voice" placeholder="the model's default" size="18"></label>
+          <label>Format <select id="test-format">
+            <option value="">the model's default</option><option>wav</option><option>mp3</option><option>pcm</option>
+          </select></label>
+          <button type="button" id="test-speak">Speak</button>
+        </div>
+      </div>
+
+      <div class="test-pane" data-pane="realtime" hidden>
+        <div class="setup-actions">
+          <label>Reply with <select id="test-modes">
+            <option value="">the model's choice</option><option value="audio">voice</option>
+            <option value="text">text</option><option value="text,audio">text and voice</option>
+          </select></label>
+          <button type="button" id="test-live">Start a session</button>
+          <button type="button" class="secondary" id="test-talk" data-idle="Talk" disabled>Talk</button>
+        </div>
+        <div class="setup-actions">
+          <input id="test-type" placeholder="or type a message" size="40" aria-label="Typed message" disabled>
+          <button type="button" class="secondary" id="test-type-send" disabled>Send</button>
+        </div>
+      </div>
+
+      <div class="test-pane" data-pane="decision" hidden>
+        <textarea id="test-state" rows="3" aria-label="What the question is about">My card was charged twice for the same order.</textarea>
+        <div class="setup-actions">
+          <label>Question <input id="test-question" size="44" value="Which team should handle this?"></label>
+          <label>Answer is <select id="test-qtype">
+            <option value="choice">one of these</option><option value="noul">true or false</option>
+            <option value="score">a level, lowest first</option>
+          </select></label>
+        </div>
+        <textarea id="test-options" rows="3" aria-label="Options, one per line">billing: payments and refunds
+shipping: deliveries and returns
+technical: the site or app not working</textarea>
+        <div class="setup-actions"><button type="button" id="test-decide">Decide</button></div>
+        <p class="small muted">One option per line; what it means can follow a colon. A decision engine or a local
+          model gives a probability for each. A model that only answers in words names one, with no confidence.</p>
+      </div>
+
+      <p class="small" id="test-mic" hidden>The microphone works only when this page is open on the computer
+        running llmanifold, or over https.</p>
+      <p class="form-error" id="test-error" hidden></p>
+      <pre class="test-out" id="test-out" hidden></pre>
+      <audio id="test-audio" controls hidden></audio>
+      <div class="small test-meta" id="test-meta"></div>
+    </section>
+  </section>
+
+  <!-- ============================================================ setup -->
+  <section class="view" id="view-setup" hidden>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Agent CLIs on this computer</h2>
+        <button class="secondary" id="setup-refresh">Check again</button>
+      </div>
+      <p class="muted">llmanifold can answer requests with the coding CLIs installed here, signed in the way each
+        already is, so a Claude or ChatGPT plan can serve any client that speaks the OpenAI or Anthropic API.
+        Tick the models you want, then press <b>Set up</b> at the bottom: each ticked model is added with a route
+        (an alias flow) under the short name shown, and its full id works too.</p>
+      <div id="setup-clis"><div class="empty">Looking for CLIs on this computer…</div></div>
+      <h3 class="sub-head">Engines</h3>
+      <p class="muted">Model servers with an OpenAI-style API (llama.cpp, Ollama, LM Studio, vLLM and the like)
+        and whisper.cpp servers for speech to text. The addresses they usually use on this computer are asked;
+        to ask another, on this computer or your network, enter it here.</p>
+      <form class="setup-actions" id="engine-form">
+        <input name="url" placeholder="http://127.0.0.1:8080" size="34" aria-label="Address of an engine" autocomplete="off">
+        <button type="submit" class="secondary">Check this address</button>
+      </form>
+      <div id="setup-engines"><div class="empty">Looking for engines on this computer…</div></div>
+      <p class="form-error" id="setup-error" hidden></p>
+      <div class="setup-actions setup-bar">
+        <button id="setup-apply" class="edit-only" disabled>Set up the ticked models</button>
+        <span class="small" id="setup-note"></span>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>This computer</h2>
+      <div id="setup-system"><div class="empty">Checking…</div></div>
+    </section>
+  </section>
 </main>
 
 <!-- ============================================================ dialogs -->
+<dialog id="listen-dialog" class="confirm form-dialog">
+  <form id="listen-form">
+    <h2>Let other devices use the API</h2>
+    <p class="muted">The API will listen on every network connection this computer has, so anything that can
+      reach it can send requests, and those requests use your plans and keys. Your firewall may ask you to
+      allow it. The dashboard stays on this computer.</p>
+    <label class="check"><input type="checkbox" name="require_tokens" checked>
+      Require a token for every flow, and for ones added later <span class="opt">recommended: make tokens under Models and tokens</span></label>
+    <p class="form-error" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" data-close>Cancel</button>
+      <button type="submit">Open the API</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirm" class="confirm">
   <form method="dialog">
     <h2 id="confirm-title"></h2>
@@ -187,6 +337,49 @@
   </form>
 </dialog>
 
+<dialog id="chain-dialog" class="confirm form-dialog wide">
+  <form id="chain-form" autocomplete="off">
+    <h2 id="chain-title">Add a chain</h2>
+    <p class="muted small">A chain answers one request in steps, each done by a flow or a model you pick. Clients use it
+      like any model: as a chat, or through the speech routes when it starts by transcribing or ends by speaking.</p>
+    <div id="chain-templates" class="chain-templates">
+      <button type="button" class="secondary" data-template="voice"><b>Voice assistant</b>
+        <small>speech to text, answer, text to speech</small></button>
+      <button type="button" class="secondary" data-template="pick"><b>Pick who answers</b>
+        <small>a small model sorts requests between others</small></button>
+      <button type="button" class="secondary" data-template="voicepick"><b>Both</b>
+        <small>a voice assistant that picks who answers</small></button>
+    </div>
+    <div class="row2">
+      <label class="field">Name in llmanifold
+        <input name="name" required placeholder="voice-assistant" pattern="[A-Za-z0-9][A-Za-z0-9._:@+\-]*">
+      </label>
+      <label class="field">Requests at once
+        <input name="max_concurrency" type="number" min="1" max="256" value="16">
+      </label>
+    </div>
+    <div class="field" id="chain-preview-field" hidden><span>What it will do</span><div id="chain-preview"></div></div>
+    <fieldset class="field">
+      <legend>Steps, in order</legend>
+      <div id="chain-steps" class="chain-steps"></div>
+      <div class="chain-add">
+        <span>Add a step:</span>
+        <button type="button" class="small secondary" data-add-step="transcribe">Speech to text</button>
+        <button type="button" class="small secondary" data-add-step="decide">Let a model pick who answers</button>
+        <button type="button" class="small secondary" data-add-step="chat">Answer</button>
+        <button type="button" class="small secondary" data-add-step="speak">Text to speech</button>
+      </div>
+    </fieldset>
+    <label class="check" id="chain-flow-field"><input type="checkbox" name="flow" checked> Also make an alias flow with this name
+      <span class="opt">so clients can ask for it straight away; otherwise add the chain to a flow yourself</span></label>
+    <p class="form-error" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" data-close>Cancel</button>
+      <button type="submit" id="chain-save">Add chain</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="model-dialog" class="confirm form-dialog wide">
   <form id="model-form" autocomplete="off">
     <h2 id="model-title">Add a model</h2>
@@ -196,6 +389,9 @@
     <label class="field own-conn" id="preset-field">Start from
       <select name="preset">
         <option value="local">An engine on your network (llama.cpp, Strata, vLLM…)</option>
+        <option value="whisper">A speech-to-text engine (whisper.cpp server)</option>
+        <option value="decide">A decision engine on your network (POST /decide)</option>
+        <option value="jev">Jev, TypeSafe's decision API</option>
         <option value="deepseek">DeepSeek API</option>
         <option value="anthropic">Anthropic API</option>
         <option value="codex">ChatGPT plan, via Codex (sign in with ChatGPT)</option>
@@ -214,6 +410,9 @@
       <label class="field own-conn">API type
         <select name="dialect"><option value="openai">OpenAI-compatible</option><option value="anthropic">Anthropic</option>
           <option value="responses">OpenAI Responses (Codex)</option>
+          <option value="whisper-cpp">whisper.cpp server (speech to text)</option>
+          <option value="systemone">Decisions, Jev-style (/v1/systemone)</option>
+          <option value="decide">Decisions, as a list (/decide)</option>
           <option value="claude-code">Claude Code CLI on this host</option><option value="codex-cli">Codex CLI on this host</option>
           <option value="opencode">OpenCode CLI on this host</option></select>
       </label>
@@ -287,6 +486,9 @@
         <input name="rate_limit" type="number" min="1" step="1" placeholder="no limit">
       </label>
     </div>
+    <label class="field" id="voices-field">Voice names <span class="opt">for a model that speaks: the name a client asks for = this engine's own, comma separated; * is any other name. E.g. alloy=female, *=male</span>
+      <input name="voices" placeholder="blank: pass the client's voice name through">
+    </label>
     <p class="muted small">Each flow can set its own requests at once, requests per minute, give-up time and
       backlog help for this model, with <b>Limits</b> on its lane in the Overview; these are the defaults.</p>
     <label class="field">Help clear a backlog <span class="opt">when this is a flow's fallback: take requests once this many are waiting for a lane. Blank: only when the pool fails or the longest wait runs out.</span>
@@ -429,6 +631,9 @@
     </label>
     <label class="field">Background requests may use at most <span class="opt">lanes; blank for no limit</span>
       <input name="background_max_lanes" type="number" min="1" step="1">
+    </label>
+    <label class="field">Decisions: ask the fallbacks when less sure than <span class="opt">0 to 1, e.g. 0.6; blank to take every answer. Only for /v1/systemone requests and chains that decide</span>
+      <input name="min_confidence" type="number" min="0.01" max="1" step="0.01">
     </label>
     <label class="check"><input type="checkbox" name="allow_metered_unauthenticated"> Let callers without a token use paid fallbacks
       <span class="opt">anyone who can reach the API could then spend money on this flow; tokens are the safer way</span></label>

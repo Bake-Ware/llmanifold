@@ -40,6 +40,8 @@ def audio_parts(messages: list) -> list[tuple[dict, int, Upload]]:
             if not (isinstance(part, dict) and part.get("type") == "input_audio"):
                 continue
             a = part.get("input_audio") or {}
+            if not isinstance(a, dict):
+                raise ChainError("input_audio must be an object with data and format")
             fmt = str(a.get("format") or "wav").lower()
             try:
                 data = base64.b64decode(a.get("data") or "", validate=True)

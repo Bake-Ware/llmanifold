@@ -13,7 +13,7 @@ import yaml
 from llmanifold import harness as H
 from llmanifold import host, icon, tray
 from llmanifold import setup as S
-from llmanifold.apps import drop_outsiders, serve
+from llmanifold.apps import drop_outsiders, follow_listen, serve
 from llmanifold.config import load
 from llmanifold.proxy import Core
 from llmanifold.store import Store
@@ -332,6 +332,17 @@ def test_an_attached_icon_leaves_the_server_alone(tmp_path, monkeypatch):
     assert said == [(True, None, "http://127.0.0.1:1240/")] and t.server is None
 
 
+def test_the_tooltip_fits_the_backend(tmp_path, monkeypatch):
+    quota = [{"used_percent": 10, "window_seconds": 604800}] * 2
+    status = {"endpoints": [{"name": f"计划{i}", "healthy": True, "quota": quota} for i in range(6)]}
+    assert tray.tooltip(status).endswith("...") and len(tray.tooltip(status)) == tray.TIP_MAX
+    icon_class = type("Icon", (), {"__module__": "pystray._xorg"})
+    monkeypatch.setitem(sys.modules, "pystray", type("m", (), {"Icon": icon_class}))
+    t = tray.Tray(None, None, tmp_path / "x.log", attach="http://127.0.0.1:1240")
+    t.status = status
+    t.title().encode("latin-1")
+
+
 def test_one_attached_icon_at_a_time(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "data_dir", lambda: tmp_path)
     first = tray._only_icon("http://127.0.0.1:1240")
@@ -373,7 +384,7 @@ def _free_port() -> int:
 
 
 async def test_api_moves_to_a_new_address_without_a_restart(tmp_path):
-    a, b, admin = _free_port(), _free_port(), _free_port()
+    a, b, c, admin = (_free_port() for _ in range(4))
     path = tmp_path / "config.yaml"
     path.write_text(f"listen: {{api: '127.0.0.1:{a}', admin: '127.0.0.1:{admin}'}}\ndata_dir: {tmp_path.as_posix()}\n")
     up: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -393,6 +404,17 @@ async def test_api_moves_to_a_new_address_without_a_restart(tmp_path):
             with pytest.raises(OSError):                      # a taken port: it stays where it was
                 await core.rebind_api(f"127.0.0.1:{admin}")
             async with http.get(f"http://127.0.0.1:{b}/healthz") as r:
+                assert r.status == 200
+            # the config names another address and someone presses reload: the API follows it there
+            path.write_text(path.read_text().replace(f":{a}'", f":{c}'"))
+            async with http.post(f"http://127.0.0.1:{admin}/api/reload") as r:
+                assert r.status == 200
+            assert core.api_bound == f"127.0.0.1:{c}"
+            async with http.get(f"http://127.0.0.1:{c}/healthz") as r:
+                assert r.status == 200
+            core.cfg.api_listen = "127.0.0.1:99999"           # nothing a config check let through may stop it
+            await follow_listen(core)
+            async with http.get(f"http://127.0.0.1:{c}/healthz") as r:
                 assert r.status == 200
     finally:
         task.cancel()

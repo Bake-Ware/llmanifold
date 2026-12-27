@@ -142,7 +142,7 @@ def tooltip(status: dict | None) -> str:
     busy = sum(e.get("inflight") or 0 for e in eps)
     head = f"llmanifold: {len(eps)} model{'s' if len(eps) != 1 else ''}" + (f", {busy} running" if busy else "")
     text = "\n".join([head, *usage_lines(status)])
-    return text if len(text) <= TIP_MAX else text[:TIP_MAX - 1] + "…"
+    return text if len(text) <= TIP_MAX else text[:TIP_MAX - 3] + "..."
 
 
 # ---------------------------------------------------------------- the server, in a thread of this process
@@ -196,8 +196,11 @@ def _call(base: str, path: str, method: str = "GET", body: dict | None = None, t
     req = urllib.request.Request(base.rstrip("/") + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Content-Type": "application/json"})
+    # a proxy set for this session is no way to reach a server on this computer
+    local = host.is_local(urllib.parse.urlsplit(base).netloc)
+    opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if local else []))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             return json.loads(r.read() or b"null")
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -284,6 +287,14 @@ class Tray:
             self.icon.stop()
 
     # ---- drawing
+    def title(self) -> str:
+        """The tooltip, in letters the icon's backend can take (plain X11 titles are Latin-1)."""
+        text = tooltip(self.status)
+        import pystray
+        if pystray.Icon.__module__.endswith("_xorg"):
+            text = text.encode("latin-1", "replace").decode("latin-1")
+        return text
+
     def menu(self):
         import pystray
         Item, Menu = pystray.MenuItem, pystray.Menu
@@ -328,7 +339,7 @@ class Tray:
         if state != self._shown[0]:
             self.icon.icon = art.render(64, state)
         if (state, text) != self._shown:
-            self.icon.title = tooltip(self.status)
+            self.icon.title = self.title()
             self.icon.update_menu()
         self._shown = (state, text)
 
@@ -350,7 +361,7 @@ class Tray:
         # unless there is nothing set up yet
         if open_browser and (needs_setup or not startup):
             self.open("#setup" if needs_setup else "")
-        self.icon = pystray.Icon("llmanifold", art.render(64, icon_state(self.status)), tooltip(self.status),
+        self.icon = pystray.Icon("llmanifold", art.render(64, icon_state(self.status)), self.title(),
                                  menu=pystray.Menu(self.menu))
 
         def ready(icon) -> None:

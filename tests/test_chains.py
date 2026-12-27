@@ -1,9 +1,12 @@
 """Adapters (whisper.cpp's form, voice names) and chain endpoints: steps that each go to a flow."""
+import asyncio
 import base64
 import copy
 import json
+from pathlib import Path
 
 import pytest
+import yaml
 
 from llmanifold import chain as C
 from llmanifold.config import ConfigError, Step, parse
@@ -471,3 +474,54 @@ async def test_the_speak_steps_format_is_used_when_the_client_names_none(stack):
     assert s.fakes["s"].bodies[-1]["response_format"] == "mp3"
     await s.api.post("/v1/chat/completions", json=parts(modalities=["text", "audio"], audio={"format": "opus"}))
     assert s.fakes["s"].bodies[-1]["response_format"] == "opus"
+
+
+# ---------------------------------------------------------------- flows that hold different kinds of engine
+
+async def test_speech_does_not_wait_for_chats_queued_on_another_engine(stack):
+    s = await stack({"c": {"kind": "openai", "max_concurrency": 1},
+                     "w": {"kind": "openai", "dialect": "whisper-cpp", "max_concurrency": 1}},
+                    {"all": {"pool": ["c", "w"], "queue_timeout": 5}})
+    router, flow = s.core.router, s.core.cfg.models["all"]
+    chat, ear = s.core._able(flow, "chat"), s.core._able(flow, "transcription")
+    running = await router.acquire(chat, key=None, background=False, timeout=1, rid="1")
+    waiting = asyncio.create_task(router.acquire(chat, key=None, background=False, timeout=5, rid="2"))
+    await asyncio.sleep(0.05)
+    assert router.queue_depth("all") == 1
+    st = await asyncio.wait_for(router.acquire(ear, key=None, background=False, timeout=1, rid="3"), 0.5)
+    assert st.name == "w"
+    await router.release(running, False, "1")
+    assert (await waiting).name == "c"
+
+
+async def test_a_fallback_that_can_speak_is_used_whatever_the_triggers(stack):
+    s = await stack({"a": {"kind": "anthropic"}, "s": {"kind": "openai"}},
+                    {"all": {"pool": ["a"], "fallback": ["s"], "fallback_on": ["connect", "5xx"]}})
+    r = await s.api.post("/v1/audio/speech", json={"model": "all", "input": "hello"})
+    assert r.status == 200 and r.headers["X-LLManifold-Endpoint"] == "s"
+
+
+async def test_other_openai_routes_skip_engines_that_have_none(stack):
+    s = await stack({"w": {"kind": "openai", "dialect": "whisper-cpp"}, "c": {"kind": "openai"}},
+                    {"all": {"pool": ["w", "c"]}})
+    for _ in range(4):
+        r = await s.api.post("/v1/embeddings", json={"model": "all", "input": "x"})
+        assert r.headers.get("X-LLManifold-Endpoint") == "c"
+
+
+async def test_speech_that_is_no_object_is_a_bad_request(stack):
+    eps, flows = voice_stack()
+    s = await stack(eps, flows)
+    body = {"model": "voice", "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": "zz"}]}]}
+    assert (await s.api.post("/v1/chat/completions", json=body)).status == 400
+
+
+async def test_words_yaml_would_misread_are_kept_as_words(stack):
+    s = await stack({"c": {"kind": "openai"}}, {"brain": {"pool": ["c"]}})
+    chain = [{"decide": "brain", "routes": {"yes": {"to": "brain", "when": "no"}, "no": "brain"}, "default": "no"}]
+    r = await s.admin.post("/api/endpoints", json={"name": "sorter", "chain": chain})
+    assert r.status == 200, await r.text()
+    step = s.core.cfg.endpoints["sorter"].steps[0]
+    assert step.routes == {"yes": {"to": "brain", "when": "no"}, "no": {"to": "brain", "when": ""}}
+    assert step.default == "no" and "yes" in yaml.safe_load(Path(s.core.cfg.path).read_text())[
+        "endpoints"]["sorter"]["chain"][0]["routes"]

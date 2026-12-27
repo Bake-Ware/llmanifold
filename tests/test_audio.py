@@ -6,6 +6,7 @@ import aiohttp
 import pytest
 
 from llmanifold import audio as A
+from llmanifold.apps import end_live_sessions
 from llmanifold.store import Store
 
 CLIP = bytes(range(256)) * 40       # stands in for audio: any bytes must arrive unchanged
@@ -187,6 +188,17 @@ async def test_a_live_session_is_carried_both_ways(stack):
     assert s.core.router.states["a"].inflight == 0 and s.fakes["a"].active == 0
     row = s.core.recent[0]
     assert row["kind"] == "realtime" and row["ok"] == 1 and (row["tokens_in"], row["tokens_out"]) == (3, 4)
+
+
+async def test_stopping_ends_live_sessions_instead_of_waiting_for_them(stack):
+    s = await stack({"a": {"kind": "openai"}}, {"talk": {"pool": ["a"]}})
+    async with s.api.ws_connect("/v1/realtime?model=talk") as ws:
+        await ws.receive_json()
+        assert len(s.core.live) == 1
+        await end_live_sessions(s.api.app)
+        assert (await ws.receive()).data == 1001
+    await settle()
+    assert not s.core.live and s.core.router.states["a"].inflight == 0
 
 
 async def test_the_endpoint_ending_a_session_ends_it_for_the_client(stack):

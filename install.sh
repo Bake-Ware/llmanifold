@@ -63,8 +63,8 @@ else
   BIN_DIR="$HOME/.local/bin"
   UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/llmanifold.service"
   SYSTEMCTL="systemctl --user"
+  ICON_ENTRY="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/llmanifold.desktop"
 fi
-ICON_ENTRY="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/llmanifold.desktop"
 VENV="$PREFIX/venv"
 CONFIG="$CONF_DIR/config.yaml"
 
@@ -111,6 +111,8 @@ mkdir -p "$PREFIX" "$CONF_DIR" "$DATA_DIR"
   die "could not create a venv (on Debian/Ubuntu: apt install python3-venv)"
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q --upgrade "$SPEC"
+# pip leaves an install of the same version number as it is, even when the code differs
+[ -z "$UPGRADE" ] || "$VENV/bin/pip" install -q --force-reinstall --no-deps "$SPEC"
 TRAY_MENU=1
 if [ -n "$TRAY" ]; then
   # the icon's menu is drawn by GTK, whose Python side comes from the system, not from pip
@@ -205,13 +207,19 @@ fi
 
 # ---- the icon, for whoever runs the service
 if [ -n "$TRAY" ]; then
-  ADMIN_URL="$("$VENV/bin/python" -c 'import sys
+  # with a service, only the icon; without one, the icon's program runs llmanifold itself
+  ADMIN_URL=""
+  if [ -z "$NO_SERVICE" ] && [ -f "$UNIT" ]; then
+    ADMIN_URL="$("$VENV/bin/python" -c 'import sys
 from llmanifold import config, host
-url = host.local_url(config.load(sys.argv[1]).admin_listen, "")
-host.set_autostart(True, attach=url)
-print(url)' "$CONFIG")"
+print(host.local_url(config.load(sys.argv[1]).admin_listen, ""))' "$CONFIG")"
+  fi
+  "$VENV/bin/python" -c 'import sys
+from llmanifold import host
+host.set_autostart(True, sys.argv[1], sys.argv[2] or None)' "$CONFIG" "$ADMIN_URL"
   if [ -z "$NO_START" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    nohup "$VENV/bin/llmanifoldw" --attach "$ADMIN_URL" --no-open >/dev/null 2>&1 &
+    if [ -n "$ADMIN_URL" ]; then set -- --attach "$ADMIN_URL"; else set -- -c "$CONFIG"; fi
+    nohup "$VENV/bin/llmanifoldw" "$@" --no-open >/dev/null 2>&1 &
   fi
 fi
 

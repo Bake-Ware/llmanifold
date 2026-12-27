@@ -543,6 +543,9 @@ async def _cmd(argv: list[str], timeout: float = 30.0, *, stdin: bytes | None = 
     except asyncio.TimeoutError:
         _stop(proc, hard=True)
         return 124, ""
+    except asyncio.CancelledError:       # whoever asked is gone: don't leave the CLI running
+        _stop(proc, hard=True)
+        raise
     return proc.returncode or 0, out.decode("utf-8", "replace")
 
 

@@ -16,6 +16,7 @@ import os
 import socket
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -135,6 +136,9 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
     tok = core.store.lookup_token(core.client_token(request))
     if core.effective_auth(model) == "token" and not (tok and ("*" in tok["models"] or model.name in tok["models"])):
         return web.json_response(D.error_body("openai", "this model needs a valid token"), status=401)
+    # only endpoints that have such an API: a flow can also hold ones that hear, speak or decide
+    model = replace(model, pool=[n for n in model.pool if n in core.cfg.endpoints
+                                 and core.cfg.endpoints[n].dialect == "openai"])
     rid = os.urandom(6).hex()
     st = await core.router.acquire(model, key=None, background=False, timeout=model.queue_timeout,
                                    rid=rid, desc=f"passthrough {request.path}")
@@ -198,8 +202,15 @@ async def guard(request: web.Request, handler):
         return web.json_response(D.error_body(dialect, TOO_DEEP, "invalid_request_error"), status=400)
 
 
+async def end_live_sessions(app: web.Application) -> None:
+    """A live session never ends by itself, so stopping would wait on it with the API already closed."""
+    await asyncio.gather(*(ws.close(code=1001, message=b"llmanifold is restarting") for ws in list(app[CORE].live)),
+                         return_exceptions=True)
+
+
 def build_api_app(core: Core) -> web.Application:
     app = web.Application(middlewares=[guard], client_max_size=64 * 1024 ** 2)
+    app.on_shutdown.append(end_live_sessions)
     app[CORE] = core
     r = app.router
     r.add_post("/v1/chat/completions", chat)
@@ -808,6 +819,7 @@ async def a_reload(request: web.Request) -> web.Response:
         core.reload_error = str(e)
         return web.json_response({"ok": False, "error": str(e)}, status=400)
     core.apply_config(cfg)
+    await follow_listen(core)
     return web.json_response({"ok": True, "models": sorted(cfg.models), "endpoints": sorted(cfg.endpoints)})
 
 
@@ -887,6 +899,7 @@ async def a_test(request: web.Request) -> web.StreamResponse:
 
 def build_admin_app(core: Core) -> web.Application:
     app = web.Application(middlewares=[access], client_max_size=64 * 1024 ** 2)   # the Test page uploads audio
+    app.on_shutdown.append(end_live_sessions)
     app[CORE] = core
     r = app.router
     r.add_get("/", a_index)
@@ -940,6 +953,18 @@ def build_admin_app(core: Core) -> web.Application:
 
 # ======================================================================= config watcher + server
 
+async def follow_listen(core: Core) -> None:
+    """Move the API to the address the config now names, if it listens on another. An address that
+    can't be used must not take the server down: it stays where it is."""
+    addr = core.cfg.api_listen
+    if core.rebind_api is None or addr == core.api_bound:
+        return
+    try:
+        await core.rebind_api(addr)
+    except Exception as e:      # noqa: BLE001 - whatever is wrong with the address
+        log.error("couldn't move the API to %s, still on %s: %s", addr, core.api_bound, e)
+
+
 async def watch_config(core: Core, interval: float = 2.0) -> None:
     path = core.cfg.path
     if not path:
@@ -965,13 +990,8 @@ async def watch_config(core: Core, interval: float = 2.0) -> None:
             continue
         if (cfg.admin_listen, cfg.data_dir) != (core.cfg.admin_listen, core.cfg.data_dir):
             log.warning("the admin address / data_dir changed: restart llmanifold to apply those")
-        moved = cfg.api_listen != core.cfg.api_listen
         core.apply_config(cfg)
-        if moved and core.rebind_api:
-            try:
-                await core.rebind_api(cfg.api_listen)
-            except OSError as e:
-                log.error("couldn't move the API to %s: %s", cfg.api_listen, e)
+        await follow_listen(core)
         log.info("config reloaded: %d models, %d endpoints", len(cfg.models), len(cfg.endpoints))
 
 
@@ -1028,16 +1048,17 @@ async def serve(cfg: Config, on_ready=None, tray: bool = False) -> None:
             try:
                 site = web.TCPSite(api["runner"], *_split(addr))
                 await site.start()
-            except OSError:
+            except Exception:
                 api["site"] = web.TCPSite(api["runner"], *_split(api["addr"]))
                 await api["site"].start()
                 raise
             api.update(site=site, addr=addr)
+            core.api_bound = addr
             if host.is_local(addr):
                 drop_outsiders(api["runner"].server.connections)
             log.info("the API now listens on %s", addr)
 
-        core.rebind_api = rebind_api
+        core.rebind_api, core.api_bound = rebind_api, cfg.api_listen
         log.info("llmanifold %s: api %s, admin %s, %d models, %d endpoints", __version__, cfg.api_listen,
                  cfg.admin_listen, len(cfg.models), len(cfg.endpoints))
         if on_ready:

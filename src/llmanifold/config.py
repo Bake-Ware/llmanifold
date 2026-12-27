@@ -324,7 +324,7 @@ def _check_chains(cfg: Config) -> None:
 
 def _hostport(value: str, what: str) -> str:
     host, sep, port = str(value).rpartition(":")
-    if not sep or not port.isdigit():
+    if not sep or not port.isdecimal() or int(port) > 65535:
         raise ConfigError(f"{what}: expected host:port, got {value!r}")
     return value
 

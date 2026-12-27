@@ -152,7 +152,7 @@ async def test_a_list_of_questions_is_answered_with_a_list(stack, engine):
     j = await r.json()
     assert r.status == 200, j
     assert [a["id"] for a in j["answers"]] == ["team", "urgency"] and j["answers"][1]["level"] == 1
-    assert j["latency_ms"] > 0
+    assert j["latency_ms"] >= 0          # the clock ticks coarsely on Windows
     assert e.bodies[0]["state"] == {"text": "hi"}
     assert e.bodies[0]["questions"]["team"]["criteria"] == {"billing": None, "tech": None}
 

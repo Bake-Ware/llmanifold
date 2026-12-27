@@ -80,12 +80,16 @@ function Stop-Running {
     return $true
 }
 
-function Get-UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') }
+function Get-UserPath {      # as it is written, with any %VAR% in it left alone
+    (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+}
 
 function Set-OnPath([bool]$On) {
     $parts = @((Get-UserPath) -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ne $Bin.TrimEnd('\')) })
     if ($On) { $parts += $Bin }
-    [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+    Set-ItemProperty -Path 'HKCU:\Environment' -Name 'Path' -Value ($parts -join ';') -Type ExpandString
+    # setting a variable this way is what tells running programs that the environment changed
+    [Environment]::SetEnvironmentVariable('LLMANIFOLD_PATH_CHANGED', $null, 'User')
 }
 
 if ($Uninstall) {
@@ -118,7 +122,8 @@ function Test-Python([string]$Command, [string[]]$Arguments) {
 }
 
 $Upgrade = Test-Path $Exe
-if ($Upgrade) { [void](Stop-Running) }
+$WasRunning = $false
+if ($Upgrade) { $WasRunning = Stop-Running }
 
 Say "Installing llmanifold into $Venv"
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
@@ -152,7 +157,15 @@ if ($Source) {
 }
 & $Py -m pip install --quiet --disable-pip-version-check --upgrade pip
 & $Py -m pip install --quiet --disable-pip-version-check --upgrade $Spec
-if ($LASTEXITCODE -ne 0) { Die 'the install failed (see the messages above)' }
+$ok = $LASTEXITCODE -eq 0
+if ($ok -and $Upgrade) {      # pip leaves an install of the same version number as it is, even when the code differs
+    & $Py -m pip install --quiet --disable-pip-version-check --force-reinstall --no-deps $Spec
+    $ok = $LASTEXITCODE -eq 0
+}
+if (-not $ok) {
+    if ($WasRunning -and (Test-Path $ExeW)) { Start-Process -FilePath $ExeW }      # the old version, still there
+    Die 'the install failed (see the messages above)'
+}
 $Version = (& $Exe --version)
 
 # ---- the command, and a Start Menu shortcut
@@ -161,8 +174,8 @@ $Icon = Join-Path $Prefix 'llmanifold.ico'
 if (-not $NoShortcuts) {
     New-Item -ItemType Directory -Force -Path $Bin | Out-Null
     # shims, so the environment's own python and pip stay off PATH
-    Set-Content -Path (Join-Path $Bin 'llmanifold.cmd') -Encoding ASCII -Value "@`"$Exe`" %*"
-    Set-Content -Path (Join-Path $Bin 'llmanifoldw.cmd') -Encoding ASCII -Value "@start `"`" `"$ExeW`" %*"
+    Set-Content -Path (Join-Path $Bin 'llmanifold.cmd') -Encoding Oem -Value "@`"$Exe`" %*"
+    Set-Content -Path (Join-Path $Bin 'llmanifoldw.cmd') -Encoding Oem -Value "@start `"`" `"$ExeW`" %*"
     $OnPath = ((Get-UserPath) -split ';') -contains $Bin
     if (-not $OnPath) { Set-OnPath $true }
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)

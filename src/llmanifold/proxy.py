@@ -338,6 +338,8 @@ class Core:
         self.chatgpt.on_signed_in = self._signed_in
         self.harness = H.Status()
         self.tray = False             # run by the tray app, which can restart it and start it with the session
+        self.live: set[web.WebSocketResponse] = set()      # clients' live sessions, to end them when stopping
+        self.api_bound: str | None = None     # set by serve(): the address the API listens on now
         self.rebind_api = None        # set by serve(): moves the API listener to a new address without a restart
         self.session: aiohttp.ClientSession | None = None
         self.recent: deque[dict] = deque(maxlen=500)
@@ -924,8 +926,8 @@ class Core:
             pool_failed = True
             if last.trigger != "connect":
                 break       # other pool members would most likely fail the same way
-        # 2. fallbacks
-        if model.fallback and falls(last.trigger):
+        # 2. fallbacks (also when nothing in the pool can do this kind of request at all)
+        if model.fallback and (falls(last.trigger) or (ctx.model.pool and not model.pool)):
             for name in model.fallback:
                 ep = self.cfg.endpoints.get(name)
                 if ep is None or name in tried:
@@ -1223,6 +1225,7 @@ class Core:
             down.headers["X-LLManifold-Endpoint"] = st.name
             await down.prepare(request)
             responder.resp, responder.endpoint = down, st.name
+            self.live.add(down)
             st.mark_ok()
 
             async def pump(src, dst, from_endpoint: bool) -> None:
@@ -1252,6 +1255,7 @@ class Core:
                 with contextlib.suppress(Exception):
                     await down.close()
         finally:
+            self.live.discard(responder.resp)
             with contextlib.suppress(Exception):
                 await up.close()
         st.served()

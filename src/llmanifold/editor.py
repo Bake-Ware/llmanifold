@@ -24,6 +24,7 @@ from typing import Any, Callable
 import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 from ruamel.yaml.tokens import CommentToken
 
 from .config import CONNECTION_FIELDS, DIALECTS, HARNESS_DIALECTS, MEMBER_LIMITS, PROBES, Config, ConfigError, parse
@@ -48,8 +49,24 @@ class EditError(ValueError):
     """A change that can't be made; the message is shown to the person who asked."""
 
 
+def _plain(value: Any) -> Any:
+    """A new value for the file, with its text quoted where the config loader would read it as
+    something else: written bare, `no` comes back as false and `1:30` as 90."""
+    if isinstance(value, str):
+        try:
+            same = yaml.safe_load(value) == value
+        except yaml.YAMLError:
+            same = True         # not a bare scalar either: the writer quotes it by itself
+        return value if same or not value else DoubleQuotedScalarString(value)
+    if isinstance(value, dict) and not isinstance(value, CommentedMap):
+        return CommentedMap((_plain(k), _plain(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)) and not isinstance(value, CommentedSeq):
+        return CommentedSeq(_plain(v) for v in value)
+    return value
+
+
 def _flow_seq(items) -> CommentedSeq:
-    s = CommentedSeq(list(items))
+    s = CommentedSeq(_plain(i) for i in items)
     s.fa.set_flow_style()
     return s
 
@@ -87,6 +104,8 @@ def _deepest_last(m: CommentedMap) -> tuple[CommentedMap, Any]:
     while True:
         last = list(node.keys())[-1]
         v = node[last]
+        if isinstance(v, CommentedSeq) and len(v) and not v.fa.flow_style():
+            v = v[-1]           # a list of maps (a chain's steps) ends where its last map does
         if isinstance(v, CommentedMap) and len(v):
             node = v
             continue
@@ -97,6 +116,7 @@ def _put(m: CommentedMap, key: str, value: Any) -> None:
     """Set a key. A key appended to a map takes over the blank lines that followed the old
     end of that map, so the gaps between sections stay where they were; end-of-line comments
     stay on their own keys."""
+    key, value = _plain(key), _plain(value)
     if key in m or not len(m):
         m[key] = value
         return
@@ -109,8 +129,7 @@ def _put(m: CommentedMap, key: str, value: Any) -> None:
     if not rest:
         return
     tok[2].value = first + nl
-    new_owner, new_last = (_deepest_last(value) if isinstance(value, CommentedMap) and len(value)
-                           else (m, key))
+    new_owner, new_last = _deepest_last(m)
     new_owner.ca.items[new_last] = [None, None, CommentToken("\n" + rest, tok[2].start_mark, None), None]
 
 
